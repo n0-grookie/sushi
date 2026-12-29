@@ -514,7 +514,7 @@ pub fn soloCostPriorsForWorld(
             };
         }
         return switch (tp_world) {
-            .tp1 => .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 },
+            .tp1 => .{ .plain_ms = 29.5, .step_ms = 4.8, .draft_ms = 4.5 },
             .tp2 => .{ .plain_ms = 25.0, .step_ms = 4.2, .draft_ms = 4.5 },
             .tp4, .tp8 => .{ .plain_ms = 17.0, .step_ms = 2.5, .draft_ms = 4.5 },
         };

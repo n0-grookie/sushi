@@ -9,6 +9,7 @@ const schema = @import("mistral5_weights.zig");
 const mtp = @import("mistral5_mtp.zig");
 const fwd = @import("mistral5_forward.zig");
 const stream_mod = @import("mistral5_stream.zig");
+const ane_mod = @import("mistral5_ane.zig");
 const offload = @import("mistral5_offload.zig");
 const tp = @import("../tp_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -1069,6 +1070,9 @@ pub const Model = struct {
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
     kv_offload: ?*offload.Runtime = null,
+    ane: ?*ane_mod.Engine = null,
+    ane_attempted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ane_mu: std.Io.Mutex = .init,
     s: api.Stream,
     mtp_enabled: bool,
     plain_keep_hidden: bool = true,
@@ -1267,8 +1271,24 @@ pub const Model = struct {
         return m;
     }
 
+    pub fn ensureAneEngine(self: *Model, rows_count: c_int) ?*ane_mod.Engine {
+        if (tp.on() or self.shard.isActive()) return null;
+        if (self.ane_attempted.load(.acquire)) return self.ane;
+        if (rows_count < ane_mod.tile_rows) return null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.ane_mu.lockUncancelable(io);
+        defer self.ane_mu.unlock(io);
+        if (self.ane_attempted.load(.monotonic)) return self.ane;
+        if (ane_mod.isEnabled()) {
+            self.ane = ane_mod.Engine.init(self.allocator, &self.config, &self.weights) catch null;
+        }
+        self.ane_attempted.store(true, .release);
+        return self.ane;
+    }
+
     pub fn deinit(self: *Model) void {
         self.own.deinit();
+        if (self.ane) |eng| eng.deinit();
         if (self.kv_offload) |rt| rt.destroy();
         if (self.stream) |st| st.deinit();
         self.weights.deinit(self.allocator);
@@ -1734,6 +1754,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     defer api.free(flat);
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
     const n: usize = @intCast(shape[1]);
+    r.end_tokens = ctx.cache.end_tokens;
     const reserve_need = if (ctx.cache.end_tokens > 0) @min(r.limit, ctx.cache.end_tokens) else r.cache.pos +| n;
     const will_reserve = reserve_need > 0 and (reserve_need > r.cache.capacity or r.cache.offload_kv != (r.offload_rt != null));
     // Arm BEFORE `r.reserve` so cache growth cannot stack on top of stale wide `pool_free`;

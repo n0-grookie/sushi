@@ -96,6 +96,7 @@ pub const G1_GEMV_BM1_W6A16_SOURCE = msl.G1_GEMV_BM1_W6A16_SOURCE;
 pub const G1_GEMV_BM1_NR2_W6A16_SOURCE = msl.G1_GEMV_BM1_NR2_W6A16_SOURCE;
 pub const G1_GEMV_W6A16_SOURCE = msl.G1_GEMV_W6A16_SOURCE;
 pub const G1_GEMV_W6A16_SPLITK_SOURCE = msl.G1_GEMV_W6A16_SPLITK_SOURCE;
+pub const G1_NON_NAX_SPLITK_SOURCE = msl.G1_NON_NAX_SPLITK_SOURCE;
 const greedy_source = msl.greedy_source;
 const greedy_multi_source = msl.greedy_multi_source;
 const greedy_pick_source = msl.greedy_pick_source;
@@ -130,6 +131,7 @@ var g1_gemv_bm1_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_bm1_nr2_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_non_nax_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_w6a8_fallback_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_regnax16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_regnax32_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -231,6 +233,24 @@ fn ensureContiguous(s: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_contiguous(&out, a, false, s));
     return out;
+}
+
+fn needsAligned16Copy(off: ?usize) bool {
+    return if (off) |o| (o % 16 != 0) else true;
+}
+
+/// Ensures contiguous layout AND 16-byte base alignment for uint4/float4 vectorized loads.
+/// Zero-copy on the normal 16B-aligned path; conservatively copies on unaligned or unknown-offset views.
+fn ensureAligned16(s: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
+    const c = try ensureContiguous(s, a);
+    if (needsAligned16Copy(mlx.engine.byteOffset(c))) {
+        defer _ = mlx.mlx_array_free(c);
+        var owned = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(owned);
+        try mlx.check(mlx.engine.copyOwned(&owned, c));
+        return owned;
+    }
+    return c;
 }
 
 // ── Public API ──
@@ -375,7 +395,13 @@ pub fn warmGreedyHead(s: mlx.mlx_stream) !void {
 
 const g1_dequant_min_m: c_int = 512;
 const g1_dequant_max_w16_bytes: u64 = 128 * 1024 * 1024;
+const g1_dequant_large_ram_w16_bytes: u64 = 384 * 1024 * 1024;
 const g1_cast_max_x16_bytes: u64 = 64 * 1024 * 1024;
+const g1_cast_large_ram_x16_bytes: u64 = 128 * 1024 * 1024;
+
+fn g1HasLargeRam(s: mlx.mlx_stream) bool {
+    return mlx.engine.isStream(s) and @import("status.zig").getTotalMemBytes() >= 64 * 1024 * 1024 * 1024;
+}
 
 fn nTileChunkForW16(n: c_int, k: c_int) c_int {
     const row_bytes = @as(u64, @intCast(k)) * 2;
@@ -409,16 +435,18 @@ fn castXF16(
     rows: c_int,
     k: c_int,
 ) !mlx.mlx_array {
+    const xa = try ensureAligned16(s, x_2d);
+    defer _ = mlx.mlx_array_free(xa);
     const grid_x: c_int = std.math.cast(c_int, @divExact(@as(i64, k), 8)) orelse return error.ShapeOverflow;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, k }, 2, .float16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, rows, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(x_2d)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(xa)));
     const mk = try makeKernel(&g1_cast_x_f16_kernel, "sushi_fast6_g1_cast_x_f16", &.{"x"}, &.{"x16"}, G1_CAST_X_F16_SOURCE, "");
     var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
-    try applyKernel(mk, cfg, &.{x_2d}, &outs, s);
+    try applyKernel(mk, cfg, &.{xa}, &outs, s);
     return outs[0];
 }
 
@@ -431,18 +459,20 @@ fn gemmG1W16(
     rows: c_int,
     out_dtype: mlx.mlx_dtype,
 ) !mlx.mlx_array {
-    const threads: c_int = 256;
+    const xa = try ensureAligned16(s, x_2d);
+    defer _ = mlx.mlx_array_free(xa);
+    const threads: c_int = 128;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
-    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 127, 128)) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 63, 64)) orelse return error.ShapeOverflow;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, wi.n }, 2, out_dtype));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(x_2d)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(xa)));
     const mk = try makeKernel(&g1_gemm_f16_kernel, "sushi_fast6_g1_gemm_f16", &.{ "x", "w16", "sc" }, &.{"y"}, G1_GEMM_F16_SOURCE, "");
     var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
-    try applyKernel(mk, cfg, &.{ x_2d, w16, scc }, &outs, s);
+    try applyKernel(mk, cfg, &.{ xa, w16, scc }, &outs, s);
     return outs[0];
 }
 
@@ -458,20 +488,22 @@ fn gemmG1W16Tile(
     ld: c_int,
     into: mlx.mlx_array,
 ) !mlx.mlx_array {
-    const threads: c_int = 256;
+    const xa = try ensureAligned16(s, x_2d);
+    defer _ = mlx.mlx_array_free(xa);
+    const threads: c_int = 128;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
-    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 127, 128)) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 63, 64)) orelse return error.ShapeOverflow;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, ld }, 2, out_dtype));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(x_2d)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(xa)));
     const off_data = [_]i32{ n0, ld };
     const off_arr = try mlx.newData(&off_data, &[_]c_int{2}, .int32);
     defer _ = mlx.mlx_array_free(off_arr);
     const mk = try makeKernel(&g1_gemm_f16_tile_kernel, "sushi_fast6_g1_gemm_f16_tile", &.{ "x", "w16", "sc", "off" }, &.{"y"}, G1_GEMM_F16_TILE_SOURCE, "");
-    const iv = mlx.mlx_vector_array_new_data(&.{ x_2d, w16, scc, off_arr }, 4);
+    const iv = mlx.mlx_vector_array_new_data(&.{ xa, w16, scc, off_arr }, 4);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -501,6 +533,48 @@ pub fn warmNonNaxGemmTile(s: mlx.mlx_stream) !void {
     }
 }
 
+/// Computes a contiguous N-slice [n0 .. n0 + n_len) of a FAST6-G1 linear projection from
+/// pre-rotated x_rot [rows, K] into into (or a fresh [rows, total_n] output if into.ctx == null).
+pub fn linearRotatedSliceN(
+    s: mlx.mlx_stream,
+    x_rot: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    n0: c_int,
+    n_len: c_int,
+    total_n: c_int,
+    out_dtype: mlx.mlx_dtype,
+    into: mlx.mlx_array,
+) !mlx.mlx_array {
+    var xb: [8]c_int = undefined;
+    const xsh = try readShape(x_rot, &xb);
+    if (xsh.len != 2) return error.InvalidShape;
+    const rows = xsh[0];
+    const wi = try validateWeight(w, sc, xsh[1]);
+    if (!wi.is_g1 or n0 < 0 or n_len <= 0 or n0 + n_len > wi.n or total_n < n0 + n_len) return error.InvalidFast6Shape;
+    const wc = try ensureContiguous(s, w);
+    defer _ = mlx.mlx_array_free(wc);
+    const scc = try ensureContiguous(s, sc);
+    defer _ = mlx.mlx_array_free(scc);
+
+    var w_slice = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_slice);
+    try mlx.check(mlx.mlx_slice(&w_slice, wc, &.{ n0, 0 }, 2, &.{ n0 + n_len, wi.k_words }, 2, &.{ 1, 1 }, 2, s));
+    var tile = wi;
+    tile.n = n_len;
+    const w16 = try dequantG1W16(s, w_slice, tile);
+    defer _ = mlx.mlx_array_free(w16);
+    const large_ram = g1HasLargeRam(s);
+    const x16_limit = if (large_ram) g1_cast_large_ram_x16_bytes else g1_cast_max_x16_bytes;
+    const w16_bytes: u64 = @as(u64, @intCast(n_len)) * @as(u64, @intCast(wi.k)) * 2;
+    defer if (!large_ram and w16_bytes >= 32 * 1024 * 1024 and mlx.engine.isStream(s)) mlx.engine.trimFreeAbove(256 << 20);
+    const x16 = try optionalCastXF16(s, x_rot, rows, wi.k, x16_limit);
+    defer if (x16) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    return gemmG1W16Tile(s, x16 orelse x_rot, w16, scc, tile, rows, out_dtype, n0, total_n, into);
+}
+
 fn sliceG1Scales(s: mlx.mlx_stream, sc: mlx.mlx_array, n0: c_int, end: c_int) !mlx.mlx_array {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -512,6 +586,18 @@ fn sliceG1Scales(s: mlx.mlx_stream, sc: mlx.mlx_array, n0: c_int, end: c_int) !m
     return out;
 }
 
+fn optionalCastXF16(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, k: c_int, limit: u64) !?mlx.mlx_array {
+    const bytes = @as(u64, @intCast(rows)) * @as(u64, @intCast(k)) * 2;
+    if (mlx.mlx_array_dtype(x) == .float16 or bytes > limit) return null;
+    const had_error = mlx.errorPending();
+    const refusals = mlx.memoryRefusals();
+    return castXF16(s, x, rows, k) catch |err| {
+        if (mlx.memoryRefusals() == refusals) return err;
+        mlx.dropLatchedErrorUnless(had_error);
+        return null;
+    };
+}
+
 fn tiledG1W16(
     s: mlx.mlx_stream,
     x_2d: mlx.mlx_array,
@@ -521,16 +607,15 @@ fn tiledG1W16(
     rows: c_int,
     out_dtype: mlx.mlx_dtype,
     chunk: c_int,
+    cast_limit: u64,
 ) !mlx.mlx_array {
     const cooler = mlx.engine.isStream(s);
     defer if (cooler) mlx.engine.trimFreeAbove(256 << 20);
-    const in_dtype = mlx.mlx_array_dtype(x_2d);
-    const x16_bytes: u64 = @as(u64, @intCast(rows)) * @as(u64, @intCast(wi.k)) * 2;
-    const cast = in_dtype != .float16 and x16_bytes <= g1_cast_max_x16_bytes;
-    const act_in = if (cast) try castXF16(s, x_2d, rows, wi.k) else x_2d;
-    defer if (cast) {
-        _ = mlx.mlx_array_free(act_in);
+    const x16 = try optionalCastXF16(s, x_2d, rows, wi.k, cast_limit);
+    defer if (x16) |x| {
+        _ = mlx.mlx_array_free(x);
     };
+    const act_in = x16 orelse x_2d;
 
     const parts = if (cooler) mlx.mlx_vector_array{} else mlx.mlx_vector_array_new();
     defer if (!cooler) {
@@ -584,25 +669,32 @@ fn smatG1W6A16(
 
     const w16_bytes: u64 = @as(u64, @intCast(wi.n)) * @as(u64, @intCast(wi.k)) * 2;
     if (!nax_gate.verifyQmmNaxAvailable() and rows >= g1_dequant_min_m) {
-        if (w16_bytes <= g1_dequant_max_w16_bytes) {
-            defer if (w16_bytes >= 32 * 1024 * 1024 and mlx.engine.isStream(s)) mlx.engine.trimFreeAbove(256 << 20);
-            const w16 = try dequantG1W16(s, wc, wi);
+        const large_ram = g1HasLargeRam(s);
+        const w16_limit = if (large_ram) g1_dequant_large_ram_w16_bytes else g1_dequant_max_w16_bytes;
+        const x16_limit = if (large_ram) g1_cast_large_ram_x16_bytes else g1_cast_max_x16_bytes;
+        const trim_cap: u64 = if (large_ram) (1536 << 20) else (256 << 20);
+        if (w16_bytes <= w16_limit) single: {
+            defer if (w16_bytes >= 32 * 1024 * 1024 and mlx.engine.isStream(s)) mlx.engine.trimFreeAbove(trim_cap);
+            const had_error = mlx.errorPending();
+            const refusals = mlx.memoryRefusals();
+            const w16 = dequantG1W16(s, wc, wi) catch |err| {
+                if (mlx.memoryRefusals() == refusals) return err;
+                mlx.dropLatchedErrorUnless(had_error);
+                break :single;
+            };
             defer _ = mlx.mlx_array_free(w16);
-            const in_dtype = mlx.mlx_array_dtype(x_2d);
-            const x16_bytes: u64 = @as(u64, @intCast(rows)) * @as(u64, @intCast(wi.k)) * 2;
-            if (in_dtype != .float16 and x16_bytes <= g1_cast_max_x16_bytes) {
-                const x16 = try castXF16(s, x_2d, rows, wi.k);
-                defer _ = mlx.mlx_array_free(x16);
-                return gemmG1W16(s, x16, w16, scc, wi, rows, out_dtype);
-            }
-            return gemmG1W16(s, x_2d, w16, scc, wi, rows, out_dtype);
+            const x16 = try optionalCastXF16(s, x_2d, rows, wi.k, x16_limit);
+            defer if (x16) |x| {
+                _ = mlx.mlx_array_free(x);
+            };
+            return gemmG1W16(s, x16 orelse x_2d, w16, scc, wi, rows, out_dtype);
         }
         const chunk = nTileChunkForW16(wi.n, wi.k);
-        if (chunk >= 64) {
+        if (chunk >= 64 and chunk < wi.n) {
             const elem_bytes: u64 = if (out_dtype == .float32) 4 else 2;
             const out_bytes: u64 = @as(u64, @intCast(rows)) * @as(u64, @intCast(wi.n)) * elem_bytes;
             if (mlx.engine.isStream(s) or out_bytes <= g1_dequant_max_w16_bytes) {
-                return tiledG1W16(s, x_2d, wc, scc, wi, rows, out_dtype, chunk);
+                return tiledG1W16(s, x_2d, wc, scc, wi, rows, out_dtype, chunk, x16_limit);
             }
         }
     }
@@ -629,6 +721,7 @@ const GemvG1Kind = enum {
     sg8x8_f16,
     bm1_nr2,
     bm1,
+    non_nax_splitk,
     splitk,
     gemv,
 };
@@ -640,25 +733,36 @@ const GemvG1Plan = struct {
     rows_per_tg: i64,
     sg8x8_f16_splits: c_int,
     sg8x8_f16_bn_tiles: c_int,
+    non_nax_splitk_nr: c_int,
 };
 
 fn planGemvG1(nax: bool, input_dtype: mlx.mlx_dtype, rows: c_int, n: c_int, k: c_int) GemvG1Plan {
-    // Eight SIMD groups each need a first K=64 slice. The tile has no N tail.
-    // On NAX, small/medium N (<= 4096) for M=1..3 and deep-K M=1 shapes (N <= 5632, K >= N, K >= 4096)
-    // use 8-SG split-K (4 rows/TG, 256 threads, TG-staged FP16 LUT). Remaining M=1 shapes use 8-SG
-    // 1-row/SG `bm1_w6a16` (8 rows/TG, 256 threads, 2x SGs/core, contiguous 384B streams, TG-staged LUT).
+    // NAX keeps upstream #1568 8-SG split-K and bm1_w6a16 routing intact.
+    // Non-NAX (M3 Ultra) uses 4-SG batch-MLP NR={2,3,4} non_nax_splitk (M=1..3, K>=4096),
+    // 4-SG bm1_nr2 (M=1, K<4096), and full-grain interleaved sg8x8_f16 (M=4..8, preserving
+    // #1624 input_dtype != .float32 guard).
     const sg8x8_min_m = 2;
+    const bm_v: c_int = @min(rows, 8);
+    const non_nax_splitk = !nax and rows <= 3 and k >= 4096;
+    const non_nax_splitk_nr: c_int = if (rows == 1)
+        (if (n >= 2048) @as(c_int, 4) else 2)
+    else if (n >= 12288)
+        4
+    else if (n >= 2048)
+        3
+    else
+        2;
     const splitk_n_limit: c_int = if (nax and rows <= 3) 4096 else 1024;
-    const use_splitk = n <= splitk_n_limit or
-        (nax and rows == 1 and n <= 5632 and k >= n and k >= 4096);
+    const use_nax_splitk = nax and (n <= splitk_n_limit or
+        (rows == 1 and n <= 5632 and k >= n and k >= 4096));
+    const use_splitk = if (nax) use_nax_splitk else (!non_nax_splitk and rows > 3 and n <= 1024);
     const use_sg8x8 = input_dtype == .bfloat16 and rows >= sg8x8_min_m and rows <= 8 and
         k >= 8 * 64 and !use_splitk and @mod(n, 8) == 0 and nax;
-    const use_sg8x8_f16 = !nax and input_dtype != .float32 and rows >= 2 and rows <= 8 and k >= 4 * 64;
+    const use_sg8x8_f16 = !nax and input_dtype != .float32 and rows >= 4 and rows <= 8 and k >= 4 * 64;
     const sg8x8_f16_bn_tiles: c_int = if (n >= 4096) 2 else 1;
-    const sg8x8_f16_splits: c_int = if (n <= 2048 and k >= 8 * 64) 8 else 4;
-    const bm_v: c_int = @min(rows, 8);
-    const use_bm1_w6a16 = rows == 1 and !use_splitk;
-    const use_bm1_nr2 = !nax and use_bm1_w6a16 and n >= 12288;
+    const sg8x8_f16_splits: c_int = if (k >= 8 * 128) 8 else 4;
+    const use_bm1_w6a16 = nax and rows == 1 and !use_splitk;
+    const use_bm1_nr2 = !nax and rows == 1 and !non_nax_splitk;
 
     const kind: GemvG1Kind = if (use_sg8x8)
         .sg8x8
@@ -668,21 +772,23 @@ fn planGemvG1(nax: bool, input_dtype: mlx.mlx_dtype, rows: c_int, n: c_int, k: c
         .bm1_nr2
     else if (use_bm1_w6a16)
         .bm1
+    else if (non_nax_splitk)
+        .non_nax_splitk
     else if (use_splitk)
         .splitk
     else
         .gemv;
 
     const threads: c_int = switch (kind) {
-        .sg8x8, .bm1, .bm1_nr2 => 256,
+        .sg8x8, .bm1 => 256,
+        .bm1_nr2, .non_nax_splitk, .gemv => 128,
         .sg8x8_f16 => sg8x8_f16_splits * 32,
         .splitk => if (bm_v <= 3) 256 else 128,
-        .gemv => 128,
     };
     const rows_per_tg: i64 = switch (kind) {
-        .sg8x8, .bm1, .gemv => 8,
+        .sg8x8, .bm1, .bm1_nr2, .gemv => 8,
         .sg8x8_f16 => @as(i64, sg8x8_f16_bn_tiles) * 8,
-        .bm1_nr2 => 16,
+        .non_nax_splitk => @as(i64, non_nax_splitk_nr),
         .splitk => 4,
     };
     return .{
@@ -692,6 +798,7 @@ fn planGemvG1(nax: bool, input_dtype: mlx.mlx_dtype, rows: c_int, n: c_int, k: c
         .rows_per_tg = rows_per_tg,
         .sg8x8_f16_splits = sg8x8_f16_splits,
         .sg8x8_f16_bn_tiles = sg8x8_f16_bn_tiles,
+        .non_nax_splitk_nr = non_nax_splitk_nr,
     };
 }
 
@@ -731,6 +838,11 @@ fn gemvG1W6A16(
         .bm1, .bm1_nr2 => {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
         },
+        .non_nax_splitk => {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_V", plan.bm_v));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NR", plan.non_nax_splitk_nr));
+        },
         .splitk, .gemv => {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_V", plan.bm_v));
@@ -743,6 +855,7 @@ fn gemvG1W6A16(
         .sg8x8_f16 => try makeKernel(&g1_sg8x8_f16_kernel, "sushi_fast6_g1_sg8x8_f16_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_F16_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
         .bm1_nr2 => try makeKernel(&g1_gemv_bm1_nr2_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_nr2_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_NR2_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
         .bm1 => try makeKernel(&g1_gemv_bm1_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
+        .non_nax_splitk => try makeKernel(&g1_non_nax_splitk_kernel, "sushi_fast6_g1_non_nax_splitk_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_NON_NAX_SPLITK_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
         .splitk => try makeKernel(&g1_gemv_w6a16_splitk_kernel, "sushi_fast6_g1_gemv_w6a16_splitk", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SPLITK_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
         .gemv => try makeKernel(&g1_gemv_w6a16_kernel, "sushi_fast6_g1_gemv_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
     };
@@ -2969,15 +3082,29 @@ test "fast6_dense: planGemvG1 NAX and non-NAX routing across narrow, deep-K, war
     const p_m4_warm = planGemvG1(true, .bfloat16, 4, 1032, 128);
     try testing.expectEqual(GemvG1Kind.gemv, p_m4_warm.kind);
     try testing.expectEqual(@as(c_int, 128), p_m4_warm.threads);
-    // Non-NAX M=1 preserves splitk (N <= 1024), bm1 (1024 < N < 12288), and bm1_nr2 (N >= 12288).
-    try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .bfloat16, 1, 1024, 5632).kind);
-    try testing.expectEqual(GemvG1Kind.bm1, planGemvG1(false, .bfloat16, 1, 5632, 5632).kind);
-    try testing.expectEqual(GemvG1Kind.bm1_nr2, planGemvG1(false, .bfloat16, 1, 15440, 5632).kind);
-    // Non-NAX M=2..8 keeps bf16/f16 on sg8x8_f16, while f32 avoids FP16 narrowing via splitk/gemv.
-    try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .float32, 3, 512, 2048).kind);
+    // Non-NAX M=1..3: 4-SG batch-MLP NR={2,3,4} split-K on deep-K (K >= 4096), 4-SG bm1_nr2 for shallow M=1.
+    const p_nn_m1_narrow = planGemvG1(false, .bfloat16, 1, 1024, 5632);
+    try testing.expectEqual(GemvG1Kind.non_nax_splitk, p_nn_m1_narrow.kind);
+    try testing.expectEqual(@as(i64, 2), p_nn_m1_narrow.rows_per_tg);
+    const p_nn_m1_mid = planGemvG1(false, .bfloat16, 1, 5632, 5632);
+    try testing.expectEqual(GemvG1Kind.non_nax_splitk, p_nn_m1_mid.kind);
+    try testing.expectEqual(@as(i64, 4), p_nn_m1_mid.rows_per_tg);
+    const p_nn_m1_wide = planGemvG1(false, .bfloat16, 1, 30880, 5632);
+    try testing.expectEqual(GemvG1Kind.non_nax_splitk, p_nn_m1_wide.kind);
+    try testing.expectEqual(@as(i64, 4), p_nn_m1_wide.rows_per_tg);
+    const p_nn_m2_mid = planGemvG1(false, .bfloat16, 2, 5632, 5632);
+    try testing.expectEqual(GemvG1Kind.non_nax_splitk, p_nn_m2_mid.kind);
+    try testing.expectEqual(@as(i64, 3), p_nn_m2_mid.rows_per_tg);
+    const p_nn_m3_wide = planGemvG1(false, .bfloat16, 3, 30880, 5632);
+    try testing.expectEqual(GemvG1Kind.non_nax_splitk, p_nn_m3_wide.kind);
+    try testing.expectEqual(@as(i64, 4), p_nn_m3_wide.rows_per_tg);
+    try testing.expectEqual(GemvG1Kind.bm1_nr2, planGemvG1(false, .bfloat16, 1, 5632, 2048).kind);
+    // Non-NAX M=4..8 keeps bf16/f16 on sg8x8_f16, while f32 avoids FP16 narrowing via splitk/gemv (#1624).
+    try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .float32, 4, 512, 2048).kind);
+    try testing.expectEqual(GemvG1Kind.gemv, planGemvG1(false, .float32, 4, 2048, 512).kind);
+    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .bfloat16, 4, 512, 2048).kind);
+    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .float16, 4, 2048, 512).kind);
     try testing.expectEqual(GemvG1Kind.gemv, planGemvG1(false, .float32, 3, 2048, 512).kind);
-    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .bfloat16, 3, 512, 2048).kind);
-    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .float16, 3, 2048, 512).kind);
 }
 
 test "fast6_dense: K_OFFSET metallib bindings resolve omitted and explicit grain offsets" {
@@ -3114,4 +3241,210 @@ test "fast6_dense: KGrainOffset native G1 quantize and linear parity across k_of
             }
         }
     }
+}
+
+test "fast6_dense: finite NR2 and split-K dots on scalar-aligned rotated views" {
+    const api = @import("tensor/api.zig");
+    try api.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const device = @import("sushi_device");
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+
+    const scale = try api.newData(&[_]f32{1.0 / 256.0}, &.{ 1, 1 }, .float32);
+    defer api.free(scale);
+    for ([_]usize{ 512, 4096 }) |k| {
+        var words = @as([fast6_g1_tables.wordsForK(4096)]u32, @splat(0));
+        words[0] = 0xffff;
+        words[16] = 0x55; // Book zero, index 31 = +68 for the first four values.
+        const w = try api.newData(&words, &.{ 1, @intCast(fast6_g1_tables.wordsForK(k)) }, .int32);
+        defer api.free(w);
+        for ([_]api.Dtype{ .float16, .bfloat16 }) |dt| {
+            for (1..4) |m| {
+                var values = @as([1 + 3 * 4096]u16, @splat(0));
+                for (0..m) |i| @memset(values[1 + i * k ..][0..4], if (dt == .float16) 0x6400 else 0x4480);
+                const len: c_int = @intCast(1 + m * k);
+                const flat = try api.newData(&values, &.{len}, dt);
+                defer api.free(flat);
+                const view = try api.slice(flat, &.{1}, &.{len}, &.{1});
+                defer api.free(view);
+                const x = try api.reshape(view, &.{ @intCast(m), @intCast(k) });
+                defer api.free(x);
+                const y = try linearRotated(s, x, w, scale);
+                defer api.free(y);
+                const got = try test_support.evalToF32(testing.allocator, y, m, s);
+                defer testing.allocator.free(got);
+                for (got) |v| try testing.expectEqual(@as(f32, 1088), v);
+            }
+        }
+    }
+}
+
+test "fast6_dense: non-NAX batch-MLP split-K NR={2,3,4} and full-grain sg8x8_f16 tail-N parity" {
+    try @import("tensor/api.zig").requireGpu();
+    const device = @import("sushi_device");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+    try testing.expect(!nax_gate.verifyQmmNaxAvailable());
+
+    // 1. Verify metallib spec resolution for all NR={2,3,4} x BM_V={1,2,3} x dtype combos.
+    const resolve_cases = [_]struct { x_dt: custom.Dtype, y_dt: custom.Dtype }{
+        .{ .x_dt = .bfloat16, .y_dt = .bfloat16 },
+        .{ .x_dt = .bfloat16, .y_dt = .float32 },
+        .{ .x_dt = .float16, .y_dt = .float16 },
+        .{ .x_dt = .float32, .y_dt = .float32 },
+    };
+    for (resolve_cases) |rc| {
+        for ([_]i32{ 1, 2, 3 }) |bm_v| {
+            for ([_]i32{ 2, 3, 4 }) |nr| {
+                var resolved: custom.Resolved = undefined;
+                try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_non_nax_splitk_w6a16", &.{
+                    .{ .name = "x", .dtype = rc.x_dt },
+                    .{ .name = "w", .dtype = .int32 },
+                    .{ .name = "sc", .dtype = .float32 },
+                }, &.{rc.y_dt}, &.{
+                    .{ .name = "T", .value = .{ .dtype = rc.x_dt } },
+                    .{ .name = "BM_V", .value = .{ .int = bm_v } },
+                    .{ .name = "NR", .value = .{ .int = nr } },
+                }, &resolved));
+            }
+        }
+    }
+
+    const al = testing.allocator;
+    // 2. Non-NAX split-K NR=2 (N=1025), NR=3/4 (N=2050), and NR=4 (N=12289) tail-N parity.
+    const sk_cases = [_]struct { n: usize, k: usize, ms: []const usize, dts: []const mlx.mlx_dtype, seed: u64 }{
+        .{ .n = 1025, .k = 4096, .ms = &.{ 1, 2, 3 }, .dts = &.{ .bfloat16, .float16, .float32 }, .seed = 0xA101 },
+        .{ .n = 2050, .k = 4096, .ms = &.{ 1, 2, 3 }, .dts = &.{ .bfloat16, .float16, .float32 }, .seed = 0xA202 },
+        .{ .n = 12289, .k = 4096, .ms = &.{ 2, 3 }, .dts = &.{.bfloat16}, .seed = 0xA303 },
+    };
+    for (sk_cases) |c| {
+        const wt = try makeSyntheticFast6G1Weight(al, c.n, c.k, c.seed);
+        defer wt.deinit(al);
+        for (c.ms) |m| {
+            for (c.dts, 0..) |dt, di| {
+                const inp = try makeSyntheticInput(al, s, &.{ @intCast(m), @intCast(c.k) }, dt, c.seed + m * 17 + di);
+                defer {
+                    _ = mlx.mlx_array_free(inp.arr);
+                    al.free(inp.f32_host);
+                }
+                const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
+                defer _ = mlx.mlx_array_free(y);
+                const got = try test_support.evalToF32(al, y, m * c.n, s);
+                defer al.free(got);
+                const ref = try cpuFast6G1RefRotated(al, inp.f32_host, wt, m, dt);
+                defer al.free(ref);
+                const tol: f32 = if (dt == .bfloat16) 8.0e-3 else 1.5e-3;
+                try testing.expect(cpuRelL2(ref, got) < tol);
+            }
+        }
+    }
+
+    // 3. Full-grain interleaved sg8x8_f16 (SPLITS=4 BN=1 and SPLITS=8 BN=2) tail-N parity.
+    const sg_cases = [_]struct { n: usize, k: usize, seed: u64 }{
+        .{ .n = 257, .k = 512, .seed = 0xB101 },
+        .{ .n = 4097, .k = 1024, .seed = 0xB202 },
+    };
+    for (sg_cases) |c| {
+        const wt = try makeSyntheticFast6G1Weight(al, c.n, c.k, c.seed);
+        defer wt.deinit(al);
+        for ([_]usize{ 4, 6 }) |m| {
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }, 0..) |dt, di| {
+                const inp = try makeSyntheticInput(al, s, &.{ @intCast(m), @intCast(c.k) }, dt, c.seed + m * 19 + di);
+                defer {
+                    _ = mlx.mlx_array_free(inp.arr);
+                    al.free(inp.f32_host);
+                }
+                const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
+                defer _ = mlx.mlx_array_free(y);
+                const got = try test_support.evalToF32(al, y, m * c.n, s);
+                defer al.free(got);
+                const ref = try cpuFast6G1RefRotated(al, inp.f32_host, wt, m, dt);
+                defer al.free(ref);
+                const tol: f32 = if (dt == .bfloat16) 8.0e-3 else 2.0e-3;
+                try testing.expect(cpuRelL2(ref, got) < tol);
+            }
+        }
+    }
+}
+
+test "fast6_dense: ensureAligned16 handles non-16B-aligned contiguous slice in castXF16/gemmG1W16" {
+    const s = mlx.engine.stream();
+
+    const rows: c_int = 16;
+    const k: c_int = 128;
+    // Build a 1D buffer of [rows * k + 4] BF16 elements and slice from offset 4 (8 bytes -> mod 16 == 8!).
+    var host: [16 * 128 + 4]f32 = undefined;
+    for (&host, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.25;
+    const f32_arr = try mlx.newData(&host, &.{@intCast(host.len)}, .float32);
+    defer _ = mlx.mlx_array_free(f32_arr);
+    var bf_full = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bf_full);
+    try mlx.check(mlx.mlx_astype(&bf_full, f32_arr, .bfloat16, s));
+
+    var unaligned_1d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unaligned_1d);
+    try mlx.check(mlx.mlx_slice(&unaligned_1d, bf_full, &.{4}, 1, &.{rows * k + 4}, 1, &.{1}, 1, s));
+    var x_unaligned = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_unaligned);
+    try mlx.check(mlx.mlx_reshape(&x_unaligned, unaligned_1d, &.{ rows, k }, 2, s));
+
+    // Confirm slice is indeed unaligned (byteOffset % 16 == 8) and ensureAligned16 aligns it to 0 mod 16.
+    try std.testing.expectEqual(@as(usize, 8), mlx.engine.byteOffset(x_unaligned).? % 16);
+    const x_al = try ensureAligned16(s, x_unaligned);
+    defer _ = mlx.mlx_array_free(x_al);
+    try std.testing.expectEqual(@as(usize, 0), mlx.engine.byteOffset(x_al).? % 16);
+
+    // Run castXF16 on both the unaligned view and aligned copy; outputs must match bit-for-bit.
+    const c_un = try castXF16(s, x_unaligned, rows, k);
+    defer _ = mlx.mlx_array_free(c_un);
+    const c_al = try castXF16(s, x_al, rows, k);
+    defer _ = mlx.mlx_array_free(c_al);
+    var f_un = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f_un);
+    var f_al = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f_al);
+    try mlx.check(mlx.mlx_astype(&f_un, c_un, .float32, s));
+    try mlx.check(mlx.mlx_astype(&f_al, c_al, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f_un));
+    try mlx.check(mlx.mlx_array_eval(f_al));
+    const d_un = mlx.mlx_array_data_float32(f_un).?[0..@intCast(rows * k)];
+    const d_al = mlx.mlx_array_data_float32(f_al).?[0..@intCast(rows * k)];
+    try std.testing.expectEqualSlices(f32, d_al, d_un);
+
+    // Unknown/null offset (e.g. foreign MLX view) conservatively triggers aligned copy.
+    try std.testing.expect(needsAligned16Copy(null));
+    try std.testing.expect(needsAligned16Copy(8));
+    try std.testing.expect(!needsAligned16Copy(0));
+    try std.testing.expect(!needsAligned16Copy(16));
+
+    // Also exercise gemmG1W16 directly with the 8-byte-offset unaligned view vs aligned copy.
+    const al = std.testing.allocator;
+    const n: usize = 64;
+    const wt = try makeSyntheticFast6G1Weight(al, n, @intCast(k), 0xA777);
+    defer wt.deinit(al);
+    const wi: WeightInfo = .{ .n = @intCast(n), .k = k, .k_words = @intCast(@divExact(@as(usize, @intCast(k)), 128) * 25), .is_g1 = true };
+    const w16 = try dequantG1W16(s, wt.w_arr, wi);
+    defer _ = mlx.mlx_array_free(w16);
+    const y_un = try gemmG1W16(s, x_unaligned, w16, wt.sc_arr, wi, rows, .bfloat16);
+    defer _ = mlx.mlx_array_free(y_un);
+    const y_al = try gemmG1W16(s, x_al, w16, wt.sc_arr, wi, rows, .bfloat16);
+    defer _ = mlx.mlx_array_free(y_al);
+    const gy_un = try test_support.evalToF32(al, y_un, @as(usize, @intCast(rows)) * n, s);
+    defer al.free(gy_un);
+    const gy_al = try test_support.evalToF32(al, y_al, @as(usize, @intCast(rows)) * n, s);
+    defer al.free(gy_al);
+    try std.testing.expectEqualSlices(f32, gy_al, gy_un);
 }

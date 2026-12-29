@@ -22,6 +22,7 @@ const moe_mod = @import("mistral5_moe.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const model = @import("mistral5_model.zig");
 const fwd = @import("mistral5_forward.zig");
+const ane_mod = @import("mistral5_ane.zig");
 
 const Arr = api.Arr;
 const Trunk = trunk.Trunk;
@@ -54,6 +55,7 @@ fn hasStreamedMoeLayer(m: *const model.Model) bool {
 /// single-GPU streamed MoE only, `--kv-offload on` excluded, no vision/TP/plan/tap/profile/imatrix.
 pub fn eligible(xfm: *const Trunk, m: *const model.Model, r: *const state.Request, ctx: *const ForwardCtx) bool {
     if (tp.on() or m.shard.isActive()) return false;
+    if (m.config.dim >= 4096 and ane_mod.isEnabled()) return false;
     if (plan_api.current().mode != .off or core.dryOn()) return false;
     if (!macro_math.envEnabled("SUSHI_MISTRAL5_MACRO_PREFILL", true)) return false;
     if (m.stream == null) return false;
@@ -524,6 +526,7 @@ pub fn forwardWithWidth(xfm: *Trunk, m: *model.Model, r: *state.Request, ctx: *F
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     if (r.offload_rt != null or m.kv_offload != null) return error.TensorUnsupported;
 
+    r.end_tokens = ctx.cache.end_tokens;
     const reserve_need = if (ctx.cache.end_tokens > 0) @min(r.limit, ctx.cache.end_tokens) else r.cache.pos +| ids.len;
     const wide_cap = try model.ScopedWideCap.enterIf(xfm, true);
     defer wide_cap.end();

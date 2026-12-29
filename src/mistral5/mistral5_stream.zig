@@ -3400,10 +3400,27 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             defer api.free(got);
             const ref = try moe_mod.routedLatent(inp.latent, inp.logits, inp.bias, res_bank, inp.norm, 1e-5, opts);
             defer api.free(ref);
-            const diff = try maxAbsDiffBf16(ref, got);
+            const simd_sorted = !@import("sushi_device").current().has(.matrix_g17) and
+                lossless.needsSort(tc.t, tc.t * top_k, @intCast(lossless.naxMinRows()));
+            if (simd_sorted) {
+                const expected = try api.data(u16, ref);
+                const actual = try api.data(u16, got);
+                try std.testing.expectEqual(expected.len, actual.len);
+                var worst: u32 = 0;
+                var nonfinite: usize = 0;
+                for (expected, actual) |x, y| {
+                    if (!std.math.isFinite(f32FromBf16(x)) or !std.math.isFinite(f32FromBf16(y))) nonfinite += 1;
+                    const a: i32 = if (x >> 15 != 0) -@as(i32, x & 0x7fff) else x;
+                    const b: i32 = if (y >> 15 != 0) -@as(i32, y & 0x7fff) else y;
+                    worst = @max(worst, @abs(a - b));
+                }
+                try std.testing.expectEqual(@as(usize, 0), nonfinite);
+                try std.testing.expect(worst <= 2);
+            } else {
+                const diff = try maxAbsDiffBf16(ref, got);
+                try std.testing.expect(diff < 1e-4);
+            }
             engine.finishForward();
-
-            try std.testing.expect(diff < 1e-4);
             if (cache_slots == 4 and ci == 1) {
                 try std.testing.expectEqual(@as(u64, 2), engine.fwd_hits);
                 try std.testing.expectEqual(@as(u64, 3), engine.total_waves);

@@ -384,6 +384,15 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
         const vc = try types.VisionConfig.parseParamsObject(a, obj);
         vc.apply(config);
     };
+    // Pin prefill chunk to the static ANE tile width (2048) when dual-ANE offload is active,
+    // preserving native per-chunk cancellation, disk prefix-cache checkpoints, vision, and interleaving.
+    if (config.hidden_size >= 4096) {
+        const tile = fwd_call.anePrefillTileRows();
+        if (tile > 0) {
+            if (config.pinned_prefill_chunk == 0) config.pinned_prefill_chunk = tile;
+            config.arch_prefill_chunk_cap = tile;
+        }
+    }
 }
 
 pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
@@ -814,7 +823,7 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
         const non_nax_scope = device.withProfile(device.simdOnly());
         defer non_nax_scope.end();
         const priors = spec_traits.solo_cost_priors.?(xfm.toOpaqueConst()).?;
-        try std.testing.expectEqual(@as(f32, 7.5), priors.step_ms);
+        try std.testing.expectEqual(@as(f32, 4.8), priors.step_ms);
         try std.testing.expect(!priors.streamed);
     }
 }
@@ -1253,4 +1262,15 @@ test "mistral5 TpModelSpec.specProfile covers all Nano/Flash x CodecKind x TpWor
         try t.expectEqual(@as(usize, 34), s2.cost_policy.resident.rdma_zero_credit_max_rows);
         try t.expect(s1.solo_priors.plain_ms > s2.solo_priors.plain_ms);
     }
+}
+
+test "mistral5: arch_prefill_chunk_cap clamps prefillStartWidth when ANE active and preserves 8192 when off" {
+    const sr = @import("../settings_resolve.zig");
+    var cfg: Config = .{ .model_type = model_types[0], .hidden_size = 5632 };
+    try std.testing.expectEqual(@as(u32, 8192), cfg.prefillStartWidth());
+    try std.testing.expectEqual(@as(u32, 8192), sr.defaultChunkMaxForMem(&cfg, 256 * (@as(u64, 1) << 30)));
+    cfg.arch_prefill_chunk_cap = 2048;
+    cfg.pinned_prefill_chunk = 2048;
+    try std.testing.expectEqual(@as(u32, 2048), cfg.prefillStartWidth());
+    try std.testing.expectEqual(@as(u32, 2048), sr.defaultChunkMaxForMem(&cfg, 256 * (@as(u64, 1) << 30)));
 }

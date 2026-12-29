@@ -53,6 +53,7 @@ pub const OffloadSlotInfo = struct {
 /// Pure-CPU policy queries also exported in `host_tier == true` (`test-host-bills`, `test-host-core`).
 pub const HostPolicySigs = struct {
     pub const naxMinRows = fn () c_int;
+    pub const anePrefillTileRows = fn () u32;
     pub const exactVerifyRows = fn (*const Trunk) usize;
     pub const stageBlock = fn (*const Trunk) u32;
     pub const stochasticDraftEnabled = fn () bool;
@@ -429,6 +430,10 @@ pub const load = struct {
         return callPolicy("loadStreamedSplit", .{ io, allocator, model_dir, config });
     }
 };
+
+pub fn anePrefillTileRows() u32 {
+    return callPolicy("anePrefillTileRows", .{});
+}
 
 // ── Calib / KLD helpers (called by `mistral5_kld_capture.zig` in `mistral5.o`) ──
 pub fn calibRunLoaded(

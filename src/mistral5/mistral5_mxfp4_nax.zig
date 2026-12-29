@@ -31,12 +31,17 @@ pub fn addNaxOutputs(cfg: *api.KernelConfig, up: bool, rows: c_int, n: c_int) !v
 }
 
 pub fn sortRoutes(comptime spec: mlp.custom.KernelSpec, ids: Arr, experts: c_int) ![2]Arr {
+    return sortRoutesWindow(spec, ids, experts, 64);
+}
+
+pub fn sortRoutesWindow(comptime spec: mlp.custom.KernelSpec, ids: Arr, experts: c_int, win_m: c_int) ![2]Arr {
     const id_shape = api.getShape(ids);
     const count = id_shape[0] * id_shape[1];
-    // Each expert can waste at most 63 lanes in its final window.
-    const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
+    // Each expert can waste at most (win_m - 1) lanes in its final window.
+    const capacity = @min(count, @divTrunc(count + win_m - 1, win_m) + experts - 1);
     var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
     try cfg.addTemplate("EXPERTS", .{ .int = experts });
+    try cfg.addTemplate("WIN_M", .{ .int = win_m });
     try cfg.addOutput(id_shape, .uint32);
     try cfg.addOutput(&.{ capacity, 3 }, .uint32);
     return api.launch2(try mlp.kernel(spec), &.{ids}, &cfg);

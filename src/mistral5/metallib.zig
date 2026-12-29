@@ -2,6 +2,7 @@
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
 const msl = @import("msl.zig");
+const ane_msl = @import("mistral5_ane_msl.zig");
 const KernelSpec = custom.KernelSpec;
 const pair1 = @import("mistral5_pair1_msl.zig");
 const modules = .{
@@ -17,6 +18,7 @@ const modules = .{
     msl.mlp,
     msl.moe,
     msl.mxfp4_nax,
+    ane_msl,
 };
 
 pub const specs: []const KernelSpec = blk: {
@@ -55,8 +57,8 @@ pub const head_rows: KernelSpec = .{
     .source = msl.mlp.linear_rows_f32_source,
 };
 
-test "mistral5 metallib catalog resolves all 87 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 87), specs.len);
+test "mistral5 metallib catalog resolves all 91 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 91), specs.len);
     const Checker = struct {
         alloc: std.mem.Allocator,
         seen: *std.StringHashMapUnmanaged(void),

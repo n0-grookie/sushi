@@ -11,6 +11,7 @@ const wide = @import("mistral5_wide_res.zig");
 const mlp = @import("mistral5_mlp.zig");
 const model = @import("mistral5_model.zig");
 const stream_mod = @import("mistral5_stream.zig");
+const ane_mod = @import("mistral5_ane.zig");
 const offload_mod = @import("mistral5_offload.zig");
 const tp = @import("../tp_types.zig");
 const tp_kit = @import("../arch/tp_kit.zig");
@@ -71,6 +72,17 @@ fn linearPreQuant(o: *Ops, qa: fast6.QuantizedActivation, w: W.DenseLin) !Arr {
 fn linearMaybeRotated(o: *Ops, x: Arr, w: W.DenseLin, rotated: bool) !Arr {
     if (rotated and w.mode == .fast6_g1) return o.own(try fast6.linearRotated(o.s, x, w.weight, w.scales));
     return linear(o, x, w);
+}
+
+fn linearAne(o: *Ops, x: Arr, w: W.DenseLin, rotated: bool, ane: ?*ane_mod.Engine, block_idx: usize, kind: ane_mod.ProjKind) !Arr {
+    if (ane) |eng| {
+        if (!rotated and w.mode == .fast6_g1 and w.k_offset.isZero()) {
+            if (eng.trySplitLinear(o.s, block_idx, kind, x, w.weight, w.scales)) |arr| {
+                return o.own(arr);
+            }
+        }
+    }
+    return linearMaybeRotated(o, x, w, rotated);
 }
 
 fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Arr {
@@ -181,6 +193,8 @@ const Block = struct {
     batch: ?[]const Group = null,
     c: *const cfg.Config,
     stream: ?*stream_mod.StreamEngine = null,
+    ane: ?*ane_mod.Engine = null,
+    block_idx: usize = 0,
     shard: types.ShardInfo = .{},
     streams: Arr,
     w: *const W.BlockW,
@@ -273,7 +287,7 @@ const Block = struct {
                 defer qa.deinit();
                 const packed_in = try linearPreQuant(self.o, qa, proj);
                 return if (self.batch) |reqs|
-                    try gdpBatchProjected(self.o, reqs, self.slot, packed_in, undefined, w, self.c, do_tp_sum)
+                    try gdpBatchProjected(self.o, reqs, self.slot, packed_in, undefined, w, self.c, do_tp_sum, null, 0)
                 else blk: {
                     const gdp_y = try self.o.own(try applyGdp(self.r, self.slot, w, self.c, packed_in, undefined));
                     var out = try linear(self.o, gdp_y, w.wo);
@@ -292,11 +306,11 @@ const Block = struct {
             break :blk try self.o.slice(flat, 0, 0, rows_n);
         } else try self.input(null, rot, 0);
         return if (self.batch) |reqs| switch (self.w.attention) {
-            .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot, do_tp_sum),
-            .dsa => |w| try attentionGroupsImpl(self.o, reqs, self.slot, x, self.mixer_rot, w, self.c.dsa, do_tp_sum),
+            .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot, do_tp_sum, self.ane, self.block_idx),
+            .dsa => |w| try attentionGroupsImpl(self.o, reqs, self.slot, x, self.mixer_rot, w, self.c.dsa, do_tp_sum, self.ane, self.block_idx),
         } else switch (self.w.attention) {
-            .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot, do_tp_sum),
-            .dsa => |w| try attentionImpl(self.o, self.r, self.slot, self.pos_override orelse self.r.cache.pos, x, self.mixer_rot, w, self.c.dsa, do_tp_sum),
+            .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot, do_tp_sum, self.ane, self.block_idx),
+            .dsa => |w| try attentionImpl(self.o, self.r, self.slot, self.pos_override orelse self.r.cache.pos, x, self.mixer_rot, w, self.c.dsa, do_tp_sum, self.ane, self.block_idx),
         };
     }
 
@@ -324,7 +338,7 @@ const Block = struct {
             break :blk try linearPreQuant(self.o, qa, w.w1);
         } else blk: {
             const rot1 = canFuseRotate(self.streams, w.w1);
-            break :blk try linearMaybeRotated(self.o, try self.ffnInput(rot1), w.w1, rot1);
+            break :blk try linearAne(self.o, try self.ffnInput(rot1), w.w1, rot1, self.ane, self.block_idx, .dense_w1);
         };
         return if (canFuseQuant(up, w.w2)) blk: {
             const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale, w.w2.k_offset);
@@ -333,7 +347,7 @@ const Block = struct {
         } else blk: {
             const rot2 = canFuseRotate(up, w.w2);
             const act = try self_act(self.o, up, self.c.clamp_scale, rot2, w.w2.k_offset);
-            break :blk try linearMaybeRotated(self.o, act, w.w2, rot2);
+            break :blk try linearAne(self.o, act, w.w2, rot2, self.ane, self.block_idx, .dense_w2);
         };
     }
 
@@ -362,7 +376,7 @@ const Block = struct {
 
         const t_rows = api.getShape(shortcut)[0];
         const n_exp = api.getShape(w.gate.weight)[0];
-        const fuse_router = allow_fuse_router and t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
+        const fuse_router = allow_fuse_router and moe_mod.gateRouterFits(t_rows, n_exp);
         const routes: [2]Arr = if (fuse_router) blk: {
             const rr = try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, route_opts);
             const r0 = blk0: {
@@ -517,7 +531,7 @@ const Block = struct {
         defer if (shared_qa) |qa| qa.deinit();
         const rot_shared = shared_qa == null and canFuseRotate(self.streams, w.shared_experts.w1);
         const shared_in = if (shared_qa == null) try self.ffnInput(rot_shared) else api.none;
-        const y = try expertsImpl(sink, self.o, w, shared_in, shared_qa, shortcut, self.shortcut_rot, self.c, self.stream, rot_shared, self.shard);
+        const y = try expertsImpl(sink, self.o, w, shared_in, shared_qa, shortcut, self.shortcut_rot, self.c, self.stream, rot_shared, self.shard, self.ane, self.block_idx);
         try self.write(self.w.ffn_connection.?, y.routed, y.shared);
     }
 };
@@ -750,6 +764,16 @@ pub fn maxMoeHidden(blocks: []const W.BlockW, c: *const cfg.Config) MoeHidden {
 /// `MTLDevice.newBufferWithLength:`.
 /// Strictly preserves explicit `SUSHI_OFFLEDGER_POOL_KEEP_MB=0`, never clamps an explicit
 /// `SUSHI_OFFLEDGER_POOL_KEEP_MB` down below itself, and respects live `pool_limit`.
+/// Floors the per-layer pool trim cap to 4 GiB when 2x ANE prefill is active so
+/// fast6_g1 w16 dequant + split scratch stay warm instead of thrashing newBufferWithLength.
+/// Strictly preserves explicit base_keep == 0 and respects pool_limit.
+fn aneAdjustedKeepCap(keep_cap: u64, base_keep: u64, pool_limit: ?u64, ane_active: bool) u64 {
+    if (!ane_active or base_keep == 0) return keep_cap;
+    const ane_floor: u64 = 4096 << 20;
+    const bounded = if (pool_limit) |lim| @min(ane_floor, lim) else ane_floor;
+    return @max(keep_cap, bounded);
+}
+
 pub fn layerPoolKeepBytes(
     base_keep: u64,
     total_rows: usize,
@@ -1060,26 +1084,29 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     defer if (pending) |*p| p.deinit();
     var gdp_idx: usize = 0;
     var dsa_idx: usize = 0;
+    const overlap_moe_tp = @TypeOf(sink) == @TypeOf(null) and tp.on() and m.shard.isActive();
+    const ane_eng = if (@TypeOf(sink) == @TypeOf(null) and !overlap_moe_tp) m.ensureAneEngine(@intCast(total_rows)) else null;
     const trim_between_layers = total_rows >= 64 and !core.planActive();
-    const keep_cap = if (trim_between_layers)
-        layerPoolKeepBytes(
-            api.engine.offledgerPoolKeepBytes(),
+    const keep_cap = if (trim_between_layers) blk: {
+        const base_keep = api.engine.offledgerPoolKeepBytes();
+        const lim = core.poolLimit();
+        const raw = layerPoolKeepBytes(
+            base_keep,
             total_rows,
             r.cache.pos,
             &m.config,
             maxMoeHidden(m.weights.blocks, &m.config),
             false,
-            core.poolLimit(),
-        )
-    else
-        0;
-    const overlap_moe_tp = @TypeOf(sink) == @TypeOf(null) and tp.on() and m.shard.isActive();
-    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
+            lim,
+        );
+        break :blk aneAdjustedKeepCap(raw, base_keep, lim, ane_eng != null);
+    } else 0;
+    for (m.config.layerSlice(), m.weights.blocks, 0..) |spec, *weights, blk_idx| {
         {
             var o: Ops = .{ .s = m.s };
             defer o.deinit();
             const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
-            var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .shard = m.shard, .streams = streams, .w = weights, .slot = cursor.*, .pending = &pending };
+            var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .ane = ane_eng, .block_idx = blk_idx, .shard = m.shard, .streams = streams, .w = weights, .slot = cursor.*, .pending = &pending };
             if (overlap_moe_tp and spec.ffn == .moe) {
                 try b.mixAndMoeOverlapped();
             } else {
@@ -1093,6 +1120,8 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     }
     const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
     const out = try readoutStreams(streams, &pending, final, m.config.wide_res.max_forget);
+    errdefer api.free(out);
+    if (ane_eng) |eng| try eng.finishChunk();
     if (tp.on() and total_rows >= 64) tp.logOverlapStats(total_rows);
     return out;
 }
@@ -1109,13 +1138,13 @@ fn rowViews(o: *Ops, arrays: anytype, start: usize, end: usize) !@TypeOf(arrays)
     return views;
 }
 
-fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, do_tp_sum: bool) !Arr {
-    const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
+fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, do_tp_sum: bool, ane: ?*ane_mod.Engine, block_idx: usize) !Arr {
+    const packed_in = if (w.in_proj) |proj| try linearAne(o, x, proj, rotated, ane, block_idx, .gdp_in_proj) else null;
     const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
-    return gdpBatchProjected(o, groups, slot, packed_in, parts, w, c, do_tp_sum);
+    return gdpBatchProjected(o, groups, slot, packed_in, parts, w, c, do_tp_sum, ane, block_idx);
 }
 
-fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Arr, parts: [6]Arr, w: W.GdpW, c: *const cfg.Config, do_tp_sum: bool) !Arr {
+fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Arr, parts: [6]Arr, w: W.GdpW, c: *const cfg.Config, do_tp_sum: bool, ane: ?*ane_mod.Engine, block_idx: usize) !Arr {
     var ys: [model.max_batch]Arr = undefined;
     var n_ys: usize = 0;
     var off: usize = 0;
@@ -1200,16 +1229,16 @@ fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Ar
         i += 1;
     }
     const y = if (n_ys == 1) ys[0] else try o.own(try api.concat(ys[0..n_ys], 0));
-    var out = try linear(o, y, w.wo);
+    var out = try linearAne(o, y, w.wo, false, ane, block_idx, .gdp_wo);
     if (do_tp_sum and tp.on()) out = try tp.sum(o, out);
     return out;
 }
 
-fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, do_tp_sum: bool) !Arr {
-    const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
+fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, do_tp_sum: bool, ane: ?*ane_mod.Engine, block_idx: usize) !Arr {
+    const packed_in = if (w.in_proj) |proj| try linearAne(o, x, proj, rotated, ane, block_idx, .gdp_in_proj) else null;
     const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
     const y = try o.own(try applyGdp(req, slot, w, c, packed_in, parts));
-    var out = try linear(o, y, w.wo);
+    var out = try linearAne(o, y, w.wo, false, ane, block_idx, .gdp_wo);
     if (do_tp_sum and tp.on()) out = try tp.sum(o, out);
     return out;
 }
@@ -1244,10 +1273,12 @@ fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.Dsa
     return @import("mistral5_index.zig").forwardWithEps(o.s, x, idxWeights(w), index, p, dsa_cfg.norm_eps);
 }
 
-fn projectQkv(o: *Ops, x: Arr, x_rot: ?Arr, w: W.DsaW) ![3]Arr {
+fn projectQkv(o: *Ops, x: Arr, x_rot: ?Arr, w: W.DsaW, ane: ?*ane_mod.Engine, block_idx: usize) ![3]Arr {
     return if (w.qkv_proj) |proj| blk: {
         const joined = if (x_rot) |xr|
             try fast6.linearRotated(o.s, xr, proj.weight, proj.scales)
+        else if (ane != null and proj.mode == .fast6_g1 and proj.k_offset.isZero())
+            (ane.?.trySplitLinear(o.s, block_idx, .dsa_qkv_proj, x, proj.weight, proj.scales)) orelse try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset)
         else
             try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);
         defer api.free(joined);
@@ -1260,10 +1291,10 @@ fn projectQkv(o: *Ops, x: Arr, x_rot: ?Arr, w: W.DsaW) ![3]Arr {
 
 pub fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
     var buf: [model.max_batch]Group = undefined;
-    return attentionGroupsImpl(o, try singleRows(reqs, &buf, api.getShape(x)), slot, x, null, w, dsa_cfg, false);
+    return attentionGroupsImpl(o, try singleRows(reqs, &buf, api.getShape(x)), slot, x, null, w, dsa_cfg, false, null, 0);
 }
 
-fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_rot: ?Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig, tp_attn: bool) !Arr {
+fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_rot: ?Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig, tp_attn: bool, ane: ?*ane_mod.Engine, block_idx: usize) !Arr {
     const idx_mod = @import("mistral5_index.zig");
     const attn_mod = @import("mistral5_attn.zig");
     const offload = @import("mistral5_offload.zig");
@@ -1317,7 +1348,7 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
                 off += g.rows;
             }
             if (qkv_opt == null) {
-                qkv_opt = try projectQkv(o, x, x_rot, w);
+                qkv_opt = try projectQkv(o, x, x_rot, w, ane, block_idx);
                 out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv_opt.?[0]))));
             }
             const qkv = qkv_opt.?;
@@ -1343,12 +1374,12 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
             base_off = off;
             sub_start = sub_end;
         }
-        var res = try linear(o, out, w.wo);
+        var res = try linearAne(o, out, w.wo, false, ane, block_idx, .dsa_wo);
         if (tp_attn and tp.on()) res = try tp.sum(o, res);
         return res;
     }
 
-    const qkv = try projectQkv(o, x, x_rot, w);
+    const qkv = try projectQkv(o, x, x_rot, w, ane, block_idx);
     var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
     defer proj.deinit();
     const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
@@ -1440,16 +1471,16 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
         base_off += sub_rows;
         base_g = end_g;
     }
-    var res = try linear(o, out, w.wo);
+    var res = try linearAne(o, out, w.wo, false, ane, block_idx, .dsa_wo);
     if (tp_attn and tp.on()) res = try tp.sum(o, res);
     return res;
 }
 
 pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
-    return attentionImpl(o, req, slot, pos, x, null, w, dsa_cfg, false);
+    return attentionImpl(o, req, slot, pos, x, null, w, dsa_cfg, false, null, 0);
 }
 
-fn attentionImpl(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, x_rot: ?Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig, tp_attn: bool) !Arr {
+fn attentionImpl(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, x_rot: ?Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig, tp_attn: bool, ane: ?*ane_mod.Engine, block_idx: usize) !Arr {
     const p: c_int = @intCast(pos);
     const cache = &req.cache.dsaSlice()[slot];
     const picks = try indexPicks(o, x, w, cache.index, p, dsa_cfg);
@@ -1462,15 +1493,15 @@ fn attentionImpl(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
         const is_prefill = n_rows > 1 and !is_verify;
         var prep = try rt.prepareAttention(req_slot, @intCast(slot), pos, n_rows, picks, is_prefill, is_verify);
         defer prep.deinit();
-        const qkv = try projectQkv(o, x, x_rot, w);
+        const qkv = try projectQkv(o, x, x_rot, w, ane, block_idx);
         const y = try o.own(try rt.finishAttention(&prep, qkv[0], qkv[1], qkv[2], picks, api.none, is_prefill, is_verify));
-        var res = try linear(o, y, w.wo);
+        var res = try linearAne(o, y, w.wo, false, ane, block_idx, .dsa_wo);
         if (tp_attn and tp.on()) res = try tp.sum(o, res);
         return res;
     }
-    const qkv = try projectQkv(o, x, x_rot, w);
+    const qkv = try projectQkv(o, x, x_rot, w, ane, block_idx);
     const y = try o.own(try @import("mistral5_attn.zig").attention(qkv[0], qkv[1], qkv[2], cache.kv, p, picks));
-    var res = try linear(o, y, w.wo);
+    var res = try linearAne(o, y, w.wo, false, ane, block_idx, .dsa_wo);
     if (tp_attn and tp.on()) res = try tp.sum(o, res);
     return res;
 }
@@ -1482,7 +1513,7 @@ pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const c
 }
 
 pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
-    return expertsImpl(null, o, w, shared, null, shortcut, null, c, stream, shared_rotated, null);
+    return expertsImpl(null, o, w, shared, null, shortcut, null, c, stream, shared_rotated, null, null, 0);
 }
 
 /// Trunk `Block.moe` passes distinct `shared` and `shortcut` tensors across `mix()`
@@ -1515,6 +1546,8 @@ fn expertsImpl(
     stream: ?*stream_mod.StreamEngine,
     shared_rotated: bool,
     tp_shard: ?types.ShardInfo,
+    ane: ?*ane_mod.Engine,
+    block_idx: usize,
 ) !moe_mod.Result {
     const route_opts: moe_mod.RouteOpts = .{
         .bias_on_score = c.moe.bias_on_score,
@@ -1534,14 +1567,20 @@ fn expertsImpl(
         .expert_hi = tp_shard.?.expert_hi,
     } else route_opts;
     const fuse_router = @TypeOf(sink) == @TypeOf(null) and (w.bank != .streamed or tp_moe) and
-        t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
+        moe_mod.gateRouterFits(t_rows, n_exp);
     const logits: Arr = if (fuse_router) api.none else try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
     const fused_routes: ?[2]Arr = if (fuse_router) try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, eff_route_opts) else null;
     defer if (fused_routes) |r| {
         api.free(r[0]);
         api.free(r[1]);
     };
-    const share_input = shortcut_rot == null and canShareExpertInput(shared, shared_qa != null, shared_rotated, shortcut, w.routed_expert_down_proj, w.shared_experts.w1);
+    // Async dual-ANE shared_experts overlap: launch before routed MoE so shared_experts runs
+    // in parallel on ANE0+ANE1 while GPU executes routed MXFP4 smat_gemm (skipped under TP).
+    const use_ane_shared = !tp_moe and ane != null and shared_qa == null and !shared_rotated and
+        w.shared_experts.w1.k_offset.isZero() and w.shared_experts.w2.k_offset.isZero();
+    var ane_job: ?ane_mod.SharedJob = if (use_ane_shared) ane.?.beginSharedMlp(o.s, block_idx, shared) else null;
+    errdefer if (ane_job) |*j| ane_mod.Engine.abortSharedMlp(j);
+    const share_input = ane_job == null and shortcut_rot == null and canShareExpertInput(shared, shared_qa != null, shared_rotated, shortcut, w.routed_expert_down_proj, w.shared_experts.w1);
     const shared_proj = if (share_input) try projections(o, shortcut, 2, .{ w.routed_expert_down_proj, w.shared_experts.w1 }) else undefined;
     const latent = if (share_input)
         shared_proj[0]
@@ -1549,17 +1588,18 @@ fn expertsImpl(
         try linearMaybeRotated(o, sr, w.routed_expert_down_proj, true)
     else
         try linear(o, shortcut, w.routed_expert_down_proj);
-    const up = if (share_input)
-        shared_proj[1]
-    else if (shared_qa) |qa|
-        try linearPreQuant(o, qa, w.shared_experts.w1)
-    else
-        try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
-    const shared_partial = if (canFuseQuant(up, w.shared_experts.w2)) blk: {
-        const qa = try mlp.activateScaledQuantized(up, c.clamp_scale, w.shared_experts.w2.k_offset);
-        defer qa.deinit();
-        break :blk try linearPreQuant(o, qa, w.shared_experts.w2);
-    } else blk: {
+    const shared_partial: Arr = if (ane_job != null) api.none else blk: {
+        const up = if (share_input)
+            shared_proj[1]
+        else if (shared_qa) |qa|
+            try linearPreQuant(o, qa, w.shared_experts.w1)
+        else
+            try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
+        if (canFuseQuant(up, w.shared_experts.w2)) {
+            const qa = try mlp.activateScaledQuantized(up, c.clamp_scale, w.shared_experts.w2.k_offset);
+            defer qa.deinit();
+            break :blk try linearPreQuant(o, qa, w.shared_experts.w2);
+        }
         const rot_w2 = canFuseRotate(up, w.shared_experts.w2);
         const act = try self_act(o, up, c.clamp_scale, rot_w2, w.shared_experts.w2.k_offset);
         break :blk try linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2);
@@ -1605,9 +1645,18 @@ fn expertsImpl(
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
         .dense, .ragged, .pair1 => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
     });
+    const routed_out = try linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up);
+    const shared_out = if (ane_job) |*j| blk: {
+        // Flush GPU routed MoE so GPU and ANE run in parallel before joining ANE.
+        try api.asyncEval(&.{routed_out});
+        if (ane.?.finishSharedMlp(j)) |arr| break :blk try o.own(arr);
+        const up_fb = try linearMaybeRotated(o, shared, w.shared_experts.w1, false);
+        const act_fb = try self_act(o, up_fb, c.clamp_scale, false, .zero);
+        break :blk try linearMaybeRotated(o, act_fb, w.shared_experts.w2, false);
+    } else shared_partial;
     return .{
-        .routed = try linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up),
-        .shared = shared_partial,
+        .routed = routed_out,
+        .shared = shared_out,
     };
 }
 
@@ -1867,4 +1916,13 @@ test "mistral5 split FFN AllReduce env parser and row threshold" {
     try std.testing.expect(!shouldSplitFfnAr(4, 5));
     try std.testing.expect(shouldSplitFfnAr(5, 5));
     try std.testing.expect(shouldSplitFfnAr(16, 5));
+}
+
+test "mistral5: aneAdjustedKeepCap floors to 4 GiB when active while respecting base_keep=0 and pool_limit" {
+    const gib: u64 = 1024 << 20;
+    try std.testing.expectEqual(@as(u64, 512 << 20), aneAdjustedKeepCap(512 << 20, 256 << 20, 64 * gib, false));
+    try std.testing.expectEqual(@as(u64, 0), aneAdjustedKeepCap(0, 0, 64 * gib, true));
+    try std.testing.expectEqual(4 * gib, aneAdjustedKeepCap(512 << 20, 256 << 20, 64 * gib, true));
+    try std.testing.expectEqual(2 * gib, aneAdjustedKeepCap(512 << 20, 256 << 20, 2 * gib, true));
+    try std.testing.expectEqual(6 * gib, aneAdjustedKeepCap(6 * gib, 256 << 20, 64 * gib, true));
 }

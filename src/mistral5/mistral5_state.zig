@@ -48,6 +48,8 @@ pub const Request = struct {
     verify: ?Verify = null,
     mtp_enabled: bool = false,
     limit: usize = 0,
+    // Zero for an unbilled standalone request. Only speculative capacity is capped here.
+    end_tokens: usize = 0,
     offload_rt: ?*OffloadRuntimeOpaque = null,
     offload_slot: ?u8 = null,
     last_kvp_restored_entry: u64 = 0,
@@ -106,7 +108,20 @@ pub const Request = struct {
             if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
         }
         if (self.cache.pos != 0 and self.cache.capacity == 0) return error.Mistral5CachePositionMismatch;
-        var next = try Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
+        const reuse = self.cache.capacity != 0;
+        const ceiling = if (self.end_tokens == 0) self.limit else @min(self.limit, self.end_tokens);
+        const grow = std.math.clamp(self.cache.capacity / 4, 512, 4096);
+        const target = if (self.cache.pos != 0 and self.cache.offload_kv == want_offload)
+            @max(need, @min(ceiling, self.cache.capacity +| grow))
+        else
+            need;
+        var next = if (reuse) Cache.allocateRows(self.spec, target, self.mtp_enabled, want_offload) catch |err| blk: {
+            if (target == need) return err;
+            switch (err) {
+                error.PoolOverBudget, error.OutOfMemory, error.MetalBuffer => break :blk try Cache.allocateRows(self.spec, need, self.mtp_enabled, want_offload),
+                else => return err,
+            }
+        } else try Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
         errdefer next.deinit();
         if (self.cache.pos != 0) {
             for (self.cache.dsaSlice(), next.dsaSlice(), 0..) |src, dst, i| {
@@ -116,8 +131,14 @@ pub const Request = struct {
                 if (src.kv.ctx != null and dst.kv.ctx != null) try types.copyRows(dst.kv, src.kv, committed);
                 try types.copyRows(dst.index, src.index, committed);
             }
-            for (next.gdpSlice(), self.cache.gdpSlice()) |*dst, *src| std.mem.swap(@TypeOf(dst.*), dst, src);
             next.pos = self.cache.pos;
+        }
+        if (reuse) {
+            for (next.gdpSlice(), self.cache.gdpSlice()) |*dst, *src| std.mem.swap(@TypeOf(dst.*), dst, src);
+            // Recycled recurrent state without committed rows must start cold, as a fresh allocation does.
+            if (self.cache.pos == 0) for (next.gdpSlice()) |*layer| {
+                layer.cold = true;
+            };
         }
         self.cache.deinit();
         self.cache = next;
@@ -140,6 +161,7 @@ pub const Request = struct {
         // Free GPU KV/index/GDP buffers immediately on `releaseState -> request.reset()` so idle/draining
         // slots return GPU KV memory before HTTP response teardown calls `Slot.deinit()`.
         self.cache.deinit();
+        self.end_tokens = 0;
         self.last_kvp_restored_entry = 0;
         // Release the offload slot immediately on `releaseState -> request.reset()` so the next
         // queued request can acquire it before HTTP response teardown calls `Slot.deinit()`.
@@ -387,7 +409,7 @@ pub const Cache = struct {
     mtp: bool = false,
     offload_kv: bool = false,
 
-    fn allocateRows(spec: Spec, capacity: usize, mtp: bool, offload_kv: bool) !Cache {
+    pub fn allocateRows(spec: Spec, capacity: usize, mtp: bool, offload_kv: bool) !Cache {
         if (capacity == 0 or capacity > std.math.maxInt(c_int) or spec.gdp_count > max_gdp or spec.dsa_count > max_dsa or spec.gdp_heads == 0)
             return error.TensorShape;
         const n: c_int = @intCast(capacity);
@@ -592,4 +614,40 @@ test "Mistral Request.reset releases cache GPU buffers and drops residentBytes t
     try req.reserve(16);
     try std.testing.expectEqual(@as(usize, 16), req.cache.capacity);
     try std.testing.expect(req.residentBytes() > 0);
+}
+
+test "mistral5 cache growth respects request reservation, reuses GDP, retries exact under budget (incl sym_i8_gs16)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    for ([_]bool{ false }) |_| {
+        var r: Request = .{ .limit = 40, .spec = .{ .gdp_count = 1, .gdp_heads = 1, .dsa_count = 1 } };
+        defer r.deinit();
+        try r.reserve(2);
+        try std.testing.expectEqual(@as(usize, 2), r.cache.capacity);
+        const state_ctx = r.cache.gdp[0].state.ctx;
+        r.cache.pos = 2;
+        r.end_tokens = 20;
+        try r.reserve(3);
+        try std.testing.expectEqual(@as(usize, 20), r.cache.capacity);
+        try std.testing.expectEqual(state_ctx, r.cache.gdp[0].state.ctx);
+        r.end_tokens = 0;
+        r.cache.pos = 2;
+        try r.reserve(21);
+        try std.testing.expectEqual(@as(usize, 40), r.cache.capacity);
+        try @import("../test_expect.zig").expectError(error.Mistral5ContextExceeded, r.reserve(41));
+        r.limit = 4096;
+        const cap = api.core_mod.uncapped();
+        defer {
+            _ = api.core_mod.uncapped();
+            api.core_mod.capped(cap);
+        }
+        try api.core_mod.budget(128 * 1024);
+        try r.reserve(41);
+        try std.testing.expectEqual(@as(usize, 41), r.cache.capacity);
+        try std.testing.expectEqual(@as(usize, 2), r.cache.pos);
+    }
 }

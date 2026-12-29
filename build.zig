@@ -652,6 +652,7 @@ pub fn build(b: *std.Build) void {
             host_mod.linkLibrary(native_shims.media);
             // Pure-Zig WebP object provides the extern symbols imported via `src/webp/abi.zig`.
             host_mod.linkLibrary(native_shims.volume_space);
+            host_mod.linkLibrary(native_shims.ane_bridge);
             linkVideoFrames(host_mod);
             linkImageIO(host_mod, target);
             host_mod.addImport("webp", webp_abi_mod);
@@ -1096,7 +1097,7 @@ pub fn build(b: *std.Build) void {
     ubench_step.dependOn(&install_ubench_metallib.step);
     const ubench_mr = if (optimize == .fast) metallib_resolve_ubench_obj else null;
     const ubench_su = if (optimize == .fast) shared_units else null;
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, native_shims.volume_space, ubench_su, ubench_mr, target, strip_opt, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, native_shims.volume_space, native_shims.ane_bridge, ubench_su, ubench_mr, target, strip_opt, macos_sdk_frameworks), .{}).step);
 
     addLiteGpuTest(b, check_step, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe, test_cache);
 
@@ -2311,6 +2312,7 @@ fn addBento(
         });
         // Zero MLX, zero libc++, zero webp/stb/AVFoundation/ImageIO/webui; zero second compilation of shared units.
         bento_mod.linkLibrary(native_shims.volume_space);
+        bento_mod.linkLibrary(native_shims.ane_bridge);
         linkApple(bento_mod, macos_sdk_frameworks);
         if (target.result.os.tag == .macos) bento_mod.linkFramework("Accelerate", .{});
         attachTpShim(bento_mod, native_shims.tp);
@@ -2355,6 +2357,7 @@ fn addBento(
     host_mod.addImport("module_root", host_mod);
     // Zero MLX, zero libc++, zero webp/stb/AVFoundation/ImageIO/webui.
     host_mod.linkLibrary(native_shims.volume_space);
+    host_mod.linkLibrary(native_shims.ane_bridge);
     linkApple(host_mod, macos_sdk_frameworks);
     attachTpShim(host_mod, native_shims.tp);
 
@@ -2553,6 +2556,7 @@ fn addUbench(
     engine_tree: *const engine_digest.TreeHashes,
     tp_shim: TpShim,
     volume_space: *std.Build.Step.Compile,
+    ane_bridge: *std.Build.Step.Compile,
     shared_units: ?SharedUnits,
     metallib_resolve_ubench_obj: ?*std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
@@ -2653,6 +2657,7 @@ fn addUbench(
     }));
     linkApple(mod, macos_sdk_frameworks);
     mod.linkLibrary(volume_space);
+    mod.linkLibrary(ane_bridge);
     attachTpShim(mod, tp_shim);
     if (use_units) {
         const su = shared_units.?;
@@ -2716,6 +2721,7 @@ fn attachEngineDeps(
     _ = b;
     mod.linkLibrary(native_shims.media);
     mod.linkLibrary(native_shims.volume_space);
+    mod.linkLibrary(native_shims.ane_bridge);
     linkVideoFrames(mod);
     linkImageIO(mod, target);
     mod.addObject(webp_obj);
@@ -3255,6 +3261,7 @@ const TpShim = struct {
 const NativeShims = struct {
     tp: TpShim,
     volume_space: *std.Build.Step.Compile,
+    ane_bridge: *std.Build.Step.Compile,
     media: *std.Build.Step.Compile,
 };
 
@@ -3291,6 +3298,10 @@ fn addNativeShims(
     if (macos_sdk_frameworks) |fw_path| volume.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
     volume.mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ c_opt, "-fobjc-arc", "-fvisibility=hidden" } });
 
+    const ane = addCShimLib(b, "sushi_ane_bridge", target, optimize, strip);
+    if (macos_sdk_frameworks) |fw_path| ane.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
+    ane.mod.addCSourceFile(.{ .file = b.path("lib/ane_bridge.m"), .flags = &.{ c_opt, "-fobjc-arc", "-fvisibility=hidden" } });
+
     const media = addCShimLib(b, "sushi_media_shims", target, optimize, strip);
     media.mod.addIncludePath(b.path("lib"));
     if (macos_sdk_frameworks) |fw_path| media.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
@@ -3300,6 +3311,7 @@ fn addNativeShims(
     return .{
         .tp = addTpShim(b, target, optimize, strip, macos_sdk),
         .volume_space = volume.lib,
+        .ane_bridge = ane.lib,
         .media = media.lib,
     };
 }

@@ -1232,14 +1232,14 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 78,
-        "target_note": "<= 78 files (zero-host MSL + metal_abi + metal_compose + kernel_contracts + trellis/sources)",
+        "max_files": 79,
+        "target_note": "<= 79 files (zero-host MSL + metal_abi + metal_compose + kernel_contracts + trellis/sources + mistral5_ane_msl)",
     },
     "metallib_resolve": {
         "root": "src/metallib_resolve_unit.zig",
         "allow": _allow_metallib_resolve,
-        "max_files": 86,
-        "target_note": "<= 86 files (zero-host metallib resolver unit)",
+        "max_files": 87,
+        "target_note": "<= 87 files (zero-host metallib resolver unit)",
     },
     "cooler": {
         "root": "src/cooler_unit.zig",

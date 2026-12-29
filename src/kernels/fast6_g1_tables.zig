@@ -431,6 +431,27 @@ const msl_decode =
     \\  q2 = fast6_g1_decode4_tg(row, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
     \\  q3 = fast6_g1_decode4_tg(row, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
     \\}
+    \\template <typename Q>
+    \\__attribute__((always_inline)) static inline vec<Q, 4> fast6_g1_decode4_tg_bfi(
+    \\    const threadgroup Q* row, uint hw, uint lw, uint pm4, uint h_off, uint l_off) {
+    \\  uint i0 = insert_bits(insert_bits(extract_bits(hw, h_off +  0u, 4u), extract_bits(lw, l_off + 0u, 2u), 4u, 2u), extract_bits(pm4, 0u, 1u), 6u, 1u);
+    \\  uint i1 = insert_bits(insert_bits(extract_bits(hw, h_off +  4u, 4u), extract_bits(lw, l_off + 2u, 2u), 4u, 2u), extract_bits(pm4, 1u, 1u), 6u, 1u);
+    \\  uint i2 = insert_bits(insert_bits(extract_bits(hw, h_off +  8u, 4u), extract_bits(lw, l_off + 4u, 2u), 4u, 2u), extract_bits(pm4, 2u, 1u), 6u, 1u);
+    \\  uint i3 = insert_bits(insert_bits(extract_bits(hw, h_off + 12u, 4u), extract_bits(lw, l_off + 6u, 2u), 4u, 2u), extract_bits(pm4, 3u, 1u), 6u, 1u);
+    \\  return vec<Q, 4>(row[i0], row[i1], row[i2], row[i3]);
+    \\}
+    \\template <typename Q>
+    \\__attribute__((always_inline)) static inline void fast6_g1_decode16_tg_bfi(
+    \\    Fast6G1Block16 data, const threadgroup Q* book, uint sub16,
+    \\    thread vec<Q, 4>& q0, thread vec<Q, 4>& q1, thread vec<Q, 4>& q2, thread vec<Q, 4>& q3) {
+    \\  const uint2 h2 = data.h2; const uint l4 = data.l4, meta_u16 = data.meta;
+    \\  const threadgroup Q* row = book + ((meta_u16 & 15u) << 7u);
+    \\  const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
+    \\  q0 = fast6_g1_decode4_tg_bfi(row, h2.x, l4, mask16,        0u,  0u);
+    \\  q1 = fast6_g1_decode4_tg_bfi(row, h2.x, l4, mask16 >>  4u, 16u, 8u);
+    \\  q2 = fast6_g1_decode4_tg_bfi(row, h2.y, l4, mask16 >>  8u, 0u, 16u);
+    \\  q3 = fast6_g1_decode4_tg_bfi(row, h2.y, l4, mask16 >> 12u, 16u, 24u);
+    \\}
     \\__attribute__((always_inline)) static inline void fast6_g1_decode16(
     \\    const device uint* blk,
     \\    uint meta_u16,

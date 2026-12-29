@@ -602,6 +602,7 @@ pub const ModelConfig = struct {
     /// `prefill_plan.effectivePrefillChunk` all read THIS field, so the bill and the
     /// forward can never disagree. It never exceeds the model's `--prefill-chunk-max`.
     pinned_prefill_chunk: u32 = 0,
+    arch_prefill_chunk_cap: u32 = 0,
     /// The prefill chunk a load on the static bill fixed (`bills.fixStaticPrefillChunk`, D4): every prefill runs chunks
     /// of exactly these rows and one shorter tail, and the arena is planned for it. 0 = not fixed: the chunk is chosen
     /// as before.
@@ -882,13 +883,16 @@ pub const ModelConfig = struct {
     /// The width a per-request arch's prefill starts at; only a chunk that no longer fits beside its
     /// KV steps down. GLM's native prefill paths are built for 2048 rows.
     pub fn prefillStartWidth(self: *const ModelConfig) u32 {
-        if (arch_config.facts(self)) |f| {
-            if (f.prefill_start_width_of) |of| return of(@import("chip.zig").chipBrand());
-            if (f.prefill_start_width != 0) return f.prefill_start_width;
-        }
-        if (self.longCtxGated()) return 4096;
-        if (self.swaRingTokens() > 0) return 2048;
-        return std.math.maxInt(u32);
+        const w: u32 = blk: {
+            if (arch_config.facts(self)) |f| {
+                if (f.prefill_start_width_of) |of| break :blk of(@import("chip.zig").chipBrand());
+                if (f.prefill_start_width != 0) break :blk f.prefill_start_width;
+            }
+            if (self.longCtxGated()) break :blk 4096;
+            if (self.swaRingTokens() > 0) break :blk 2048;
+            break :blk std.math.maxInt(u32);
+        };
+        return if (self.arch_prefill_chunk_cap != 0) @min(w, self.arch_prefill_chunk_cap) else w;
     }
 
     /// Dense bf16 bytes ONE token of layer `li`'s K and V occupy. Only correct

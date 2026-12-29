@@ -195,6 +195,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     const cap = try @import("mistral5_prefix.zig").ScopedLiveCap.enter(xfm, fwd_call.modelStream(m), total > types.verify_max or will_reserve);
     defer cap.end();
     for (groups, ctxs) |g, ctx| {
+        g.req.end_tokens = ctx.cache.end_tokens;
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
     if (tp.canLeadLive()) try m5_tp.leadForwardPrefillGroups(m, groups, goals[0..n], resets[0..n], ids[0..total]);

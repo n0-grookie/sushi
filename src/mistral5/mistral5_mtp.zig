@@ -1438,7 +1438,7 @@ test "mistral5 draft solo priors split at Nano width and adapt to NAX vs non-NAX
         xfm.config.hidden_size = 4096;
         try std.testing.expectEqual(Priors{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 }, soloCostPriors(&xfm).?);
         xfm.config.hidden_size = 4097;
-        try std.testing.expectEqual(Priors{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 }, soloCostPriors(&xfm).?);
+        try std.testing.expectEqual(Priors{ .plain_ms = 29.5, .step_ms = 4.8, .draft_ms = 4.5 }, soloCostPriors(&xfm).?);
         xfm.config.expert_resident = false;
         try std.testing.expectEqual(null, soloCostPriors(&xfm));
     }

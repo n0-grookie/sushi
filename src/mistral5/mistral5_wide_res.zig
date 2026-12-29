@@ -24,7 +24,9 @@ pub const PendingWrite = struct {
 };
 
 fn sigmoid(x: f32) f32 {
-    return 1 / (1 + @exp(-x));
+    if (x >= 0) return 1 / (1 + @exp(-x));
+    const e = @exp(x);
+    return e / (1 + e);
 }
 
 /// One row, stream-major.
@@ -620,5 +622,143 @@ test "mistral5 wide write_read falls back to unfused write+read when pipeline ma
         try std.testing.expectEqualSlices(u16, try api.data(u16, y_unfused), try api.data(u16, y_capped));
         try std.testing.expectEqualSlices(f32, try api.data(f32, s_uncapped), try api.data(f32, s_capped));
         try std.testing.expectEqualSlices(u16, try api.data(u16, y_uncapped), try api.data(u16, y_capped));
+    }
+}
+
+test "mistral5 fused write preserves the small normal FP32 write gain" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const wr = try api.newData(&[_]f32{ -87.337, -87.4, -88 }, &.{3}, .float32);
+    defer api.free(wr);
+    const zero = try api.zeros(&.{3}, .float32);
+    defer api.free(zero);
+    const u = try api.newData(&[_]u16{0x3f80}, &.{ 1, 1 }, .bfloat16);
+    defer api.free(u);
+    const w = try api.reshape(u, &.{1});
+    defer api.free(w);
+    const ref = try api.zeros(&.{ 1, 3 }, .float32);
+    defer api.free(ref);
+    const fused = try api.zeros(&.{ 1, 3 }, .float32);
+    defer api.free(fused);
+    try write(ref, u, null, wr, zero);
+    const out = try writeReadout(fused, .{ .update = u, .wr = wr, .ret = zero }, .{ .logits = zero, .weight = w, .eps = 1e-5 }, 0.1);
+    defer api.free(out);
+    const want = try api.data(f32, ref);
+    try std.testing.expect(want[0] >= std.math.floatMin(f32));
+    try std.testing.expectEqualSlices(f32, want, try api.data(f32, fused));
+}
+
+test "mistral5 wide_res: stable sigmoid preserves finite non-zero scaling and GPU/CPU parity for extreme w = -100" {
+    try api.requireGpu();
+    const alloc = std.testing.allocator;
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const rows: c_int = 2;
+    const d: c_int = 128;
+    const n_elems: usize = @intCast(rows * d);
+
+    // Sign-branched stable sigmoid stays finite and strictly positive even for w < -88.72 (where exp(-w) overflows).
+    for ([_]f32{ -89.0, -95.0, -100.0 }) |w| {
+        const val = 2.0 * sigmoid(w);
+        try std.testing.expect(std.math.isFinite(val));
+        try std.testing.expect(val > 0.0);
+    }
+
+    // Direct GPU check on zero-initialized streams with u = 1:
+    // w = -87.337 and -88.0 must stay strictly positive (catches subnormal-to-zero FTZ regression),
+    // and w = -100.0 must stay finite (catches exp(-w) Inf overflow -> NaN).
+    {
+        const wr_g = try api.newData(&[_]f32{ -87.337, -88.0, -100.0 }, &.{3}, .float32);
+        defer api.free(wr_g);
+        const z3 = try api.zeros(&.{3}, .float32);
+        defer api.free(z3);
+        const upd1 = try api.newData(&[_]u16{0x3f80}, &.{ 1, 1 }, .bfloat16);
+        defer api.free(upd1);
+        const wt1 = try api.reshape(upd1, &.{1});
+        defer api.free(wt1);
+        const st_g = try api.zeros(&.{ 1, 3 }, .float32);
+        defer api.free(st_g);
+        const out1 = try writeReadout(st_g, .{ .update = upd1, .wr = wr_g, .ret = z3 }, .{ .logits = z3, .weight = wt1, .eps = 1e-5 }, 0.1);
+        defer api.free(out1);
+        const gains = try api.data(f32, st_g);
+        try std.testing.expect(std.math.isFinite(gains[0]) and gains[0] >= std.math.floatMin(f32));
+        try std.testing.expect(std.math.isFinite(gains[1]) and gains[1] > 0.0);
+        // exp(-100) ~= 3.7e-44 legitimately flushes to 0 under Apple GPU FP32 FTZ; finiteness proves no Inf->NaN.
+        try std.testing.expect(std.math.isFinite(gains[2]));
+    }
+
+    // GPU vs CPU parity check on writeReadRotated with extreme logits w = {-100, -87, 100}, ret = {100, -100, 0}, rd = {-100, 0, 100}.
+    const streams_cpu = try alloc.alloc(f32, 3 * n_elems);
+    defer alloc.free(streams_cpu);
+    for (streams_cpu, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.25;
+    const upd_cpu = try alloc.alloc(f32, n_elems);
+    defer alloc.free(upd_cpu);
+    for (upd_cpu, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.5;
+    const weight_cpu = try alloc.alloc(f32, @intCast(d));
+    defer alloc.free(weight_cpu);
+    @memset(weight_cpu, 1.0);
+
+    const wr_vals = [_]f32{ -100.0, -87.0, 100.0 };
+    const ret_vals = [_]f32{ 100.0, -100.0, 0.0 };
+    const rd_vals = [_]f32{ -100.0, 0.0, 100.0 };
+
+    // Reference CPU streams & readout (row-major [rows, 3*d]).
+    const ref_streams = try alloc.dupe(f32, streams_cpu);
+    defer alloc.free(ref_streams);
+    const ref_out = try alloc.alloc(f32, n_elems);
+    defer alloc.free(ref_out);
+    for (0..@intCast(rows)) |r| {
+        const du: usize = @intCast(d);
+        writeCpuWithForget(ref_streams[r * 3 * du ..][0 .. 3 * du], upd_cpu[r * du ..][0..du], null, wr_vals, ret_vals, 0.1);
+        readCpu(ref_streams[r * 3 * du ..][0 .. 3 * du], rd_vals, weight_cpu, 1e-5, ref_out[r * du ..][0..du]);
+    }
+
+    const streams_gpu = try api.newData(streams_cpu.ptr, &.{ rows, 3 * d }, .float32);
+    defer api.free(streams_gpu);
+    const upd_f32 = try api.newData(upd_cpu.ptr, &.{ rows, d }, .float32);
+    defer api.free(upd_f32);
+    const upd_bf16 = try api.astype(upd_f32, .bfloat16);
+    defer api.free(upd_bf16);
+    const wr_gpu = try api.newData(&wr_vals, &.{3}, .float32);
+    defer api.free(wr_gpu);
+    const ret_gpu = try api.newData(&ret_vals, &.{3}, .float32);
+    defer api.free(ret_gpu);
+    const rd_gpu = try api.newData(&rd_vals, &.{3}, .float32);
+    defer api.free(rd_gpu);
+    const wt_f32 = try api.newData(weight_cpu.ptr, &.{d}, .float32);
+    defer api.free(wt_f32);
+    const wt_gpu = try api.astype(wt_f32, .bfloat16);
+    defer api.free(wt_gpu);
+
+    const out = try writeReadRotated(
+        streams_gpu,
+        .{ .update = upd_bf16, .wr = wr_gpu, .ret = ret_gpu },
+        0.1,
+        .{ .logits = rd_gpu, .weight = wt_gpu, .eps = 1e-5 },
+        null,
+        false,
+        false,
+        0,
+    );
+    defer api.free(out);
+    const out_f32 = try api.astype(out, .float32);
+    defer api.free(out_f32);
+    try api.evalAll(&.{ streams_gpu, out_f32 });
+
+    const got_streams = try api.data(f32, streams_gpu);
+    const got_out = try api.data(f32, out_f32);
+    for (got_streams, ref_streams) |g, r| {
+        try std.testing.expect(std.math.isFinite(g));
+        try std.testing.expectApproxEqAbs(r, g, 1e-3);
+    }
+    for (got_out, ref_out) |g, r| {
+        try std.testing.expect(std.math.isFinite(g));
+        try std.testing.expectApproxEqAbs(r, g, 2e-2);
     }
 }

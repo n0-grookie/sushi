@@ -124,7 +124,7 @@ const Plan = struct {
         const pitch = p.bank.hiddenPitch();
         const n_work = if (up) p.bank.max_h else p.l;
         const out_n = if (up) pitch else p.l;
-        const threads: c_int = if (p.routes != null) 256 else 64;
+        const threads: c_int = if (p.routes != null and nax) 256 else 64;
         const tile: c_int = if (p.routes != null) 64 else @divExact(128, p.decodeLanes(up));
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n_work + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
@@ -132,7 +132,7 @@ const Plan = struct {
         try cfg.addTemplate("CLAMP", .{ .int = @bitCast(p.limit) });
         try cfg.addTemplate("L", .{ .int = p.l });
         try cfg.addTemplate("PITCH", .{ .int = pitch });
-        if (nax) try mxfp4_nax.addNaxOutputs(&cfg, up, p.rows, out_n) else try cfg.addOutput(&.{ p.rows, out_n }, .float32);
+        if (nax) try mxfp4_nax.addNaxOutputs(&cfg, up, p.rows, out_n) else try cfg.addOutput(&.{ p.rows, out_n }, if (up) .bfloat16 else .float32);
         return cfg;
     }
 
@@ -230,16 +230,12 @@ pub fn forwardRaggedPairs(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank,
     if (t >= 2 and !sorted) p.groups = try groupSmall(ids, count, @intCast(e));
     defer if (p.groups) |g| api.free(g);
     const nax = sorted and @import("sushi_device").current().has(.matrix_g17);
-    if (sorted) p.routes = try mxfp4_nax.sortRoutes(specs[4], ids, @intCast(e));
+    if (sorted) p.routes = try mxfp4_nax.sortRoutesWindow(specs[4], ids, @intCast(e), if (nax) 64 else msl.smat_window_rows);
     defer if (p.routes) |r| {
         for (r) |v| api.free(v);
     };
     if (nax) return p.int8Pairs(latent);
-    const h = if (p.routes != null) blk: {
-        const x = try api.astype(latent, .float32);
-        defer api.free(x);
-        break :blk try p.project(x, true);
-    } else try p.project(latent, true);
+    const h = try p.project(latent, true);
     defer api.free(h);
     return p.project(h, false);
 }
@@ -447,7 +443,7 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     };
     // Only the window count enters the sorted grid. Reuse the two-row shape.
     const sorted = Plan{ .bank = bank, .ids = ids, .l = 96, .topk = 1, .rows = 2, .limit = 16, .routes = .{ ids, ids } };
-    try std.testing.expectEqual([3]c_int{ 2 * 256, 2, 1 }, (try sorted.config(false, false)).grid);
+    try std.testing.expectEqual([3]c_int{ 2 * 64, 2, 1 }, (try sorted.config(false, false)).grid);
     try std.testing.expectEqual([3]c_int{ 2 * 256, 2, 1 }, (try sorted.config(false, true)).grid);
     const y = try forwardRagged(x, ids, weights, bank, 16);
     defer api.free(y);
@@ -467,7 +463,9 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     const decode_plan = Plan{ .bank = tail_bank, .ids = ids, .l = 1536, .topk = 1, .rows = 1, .limit = 16 };
     const h = try decode_plan.project(ones, true);
     defer api.free(h);
-    try std.testing.expectEqualSlices(f32, &.{ activate(1), 0, 0, activate(2) }, (try api.data(f32, h))[0..4]);
+    const h_f32 = try api.astype(h, .float32);
+    defer api.free(h_f32);
+    try std.testing.expectEqualSlices(f32, &.{ activate(1), 0, 0, activate(2) }, (try api.data(f32, h_f32))[0..4]);
 }
 
 test "mistral5 ragged decode tiles sixteen rows on K=768 W1 (LANES=8) and eight rows on W2" {
@@ -496,8 +494,8 @@ pub fn testFlashNonNaxRaggedTiles() !void {
     const windows_y: c_int = 7;
     for ([_]bool{ true, false }) |up| {
         const cfg = try sorted.gridConfig(up, false, windows_y);
-        try std.testing.expectEqual([3]c_int{ 256, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 112 * 256 else 24 * 256, windows_y, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
+        try std.testing.expectEqual([3]c_int{ if (up) 112 * 64 else 24 * 64, windows_y, 1 }, cfg.grid);
     }
     try std.testing.expect(p.l <= 2048 and @rem(p.l, 32) == 0);
     try std.testing.expect(p.bank.max_h <= 7168 and @rem(p.bank.max_h, 32) == 0);
@@ -691,7 +689,7 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
         defer api.free(y);
         const gy = try grouped.project(gh, false);
         defer api.free(gy);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h)), std.mem.sliceAsBytes(try api.data(f32, gh)));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, h)), std.mem.sliceAsBytes(try api.data(u16, gh)));
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, y)), std.mem.sliceAsBytes(try api.data(f32, gy)));
     }
 
@@ -889,8 +887,8 @@ test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5
         defer api.free(h_ref);
         const h_grp = try grouped.project(x_bf16, true);
         defer api.free(h_grp);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_ref)));
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_grp)));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, h_ind)), std.mem.sliceAsBytes(try api.data(u16, h_ref)));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, h_ind)), std.mem.sliceAsBytes(try api.data(u16, h_grp)));
 
         const y_ref = try p.project(h_ind, false);
         defer api.free(y_ref);
@@ -917,8 +915,8 @@ test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5
             defer api.free(h_u_ref);
             const h_u_grp = try grouped.project(x_unaligned, true);
             defer api.free(h_u_grp);
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_ref)));
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_grp)));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, h_ind)), std.mem.sliceAsBytes(try api.data(u16, h_u_ref)));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, h_ind)), std.mem.sliceAsBytes(try api.data(u16, h_u_grp)));
         }
     }
 }
@@ -933,7 +931,6 @@ test "mistral5 lossless branchless half4 FP4 ALU decode matches all 16 codes bit
         try std.testing.expectEqual(@as(u32, @bitCast(expected[code])), @as(u32, @bitCast(got)));
     }
     try std.testing.expect(std.mem.indexOf(u8, fp4_header, "m5_fp4[") == null);
-    try std.testing.expect(std.mem.indexOf(u8, fp4_header, "m5_fp4_vec") != null);
 }
 
 test "mistral5 lossless K=768 LANES=8 W1 and singleton/multi-hit grouped decode parity on non-NAX and NAX" {
@@ -1052,9 +1049,12 @@ test "mistral5 lossless K=768 LANES=8 W1 and singleton/multi-hit grouped decode 
             defer api.free(h_ref);
             const h_grp = try grouped.project(x_t, true);
             defer api.free(h_grp);
-            const h_ref_d = try api.data(f32, h_ref);
-            const h_grp_d = try api.data(f32, h_grp);
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(h_ref_d), std.mem.sliceAsBytes(h_grp_d));
+            const h_ref_u16 = try api.data(u16, h_ref);
+            const h_grp_u16 = try api.data(u16, h_grp);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(h_ref_u16), std.mem.sliceAsBytes(h_grp_u16));
+            const h_ref_f32 = try api.astype(h_ref, .float32);
+            defer api.free(h_ref_f32);
+            const h_ref_d = try api.data(f32, h_ref_f32);
 
             const y_ref = try p.project(h_ref, false);
             defer api.free(y_ref);
@@ -1169,7 +1169,7 @@ test "mistral5 lossless non-NAX smat multi-block prefetch and non-mult-64 N bit-
 
         const p_dec = Plan{ .bank = bank, .ids = ids, .l = l, .topk = topk, .rows = @intCast(count), .limit = 16 };
         var p_smat = p_dec;
-        p_smat.routes = try mxfp4_nax.sortRoutes(specs[4], ids, @intCast(e_cnt));
+        p_smat.routes = try mxfp4_nax.sortRoutesWindow(specs[4], ids, @intCast(e_cnt), 32);
         defer for (p_smat.routes.?) |r_arr| api.free(r_arr);
 
         // W1 (FUSE_ACT = true, K = 128 -> blocks = 4, N = 96 non-mult-64): bit-exact vs decode_source.
@@ -1180,8 +1180,8 @@ test "mistral5 lossless non-NAX smat multi-block prefetch and non-mult-64 N bit-
         const h_smat = try p_smat.project(x, true);
         defer api.free(h_smat);
         const slot_perm = try api.data(u32, p_smat.routes.?[0]);
-        const h_dec_d = try api.data(f32, h_dec);
-        const h_smat_d = try api.data(f32, h_smat);
+        const h_dec_d = try api.data(u16, h_dec);
+        const h_smat_d = try api.data(u16, h_smat);
         for (slot_perm, 0..) |slot, sorted_row| {
             const expected_row = h_dec_d[@as(usize, slot) * h_dim ..][0..h_dim];
             const actual_row = h_smat_d[sorted_row * h_dim ..][0..h_dim];
@@ -1201,5 +1201,142 @@ test "mistral5 lossless non-NAX smat multi-block prefetch and non-mult-64 N bit-
         const y_smat = try p_smat.project(h_sorted, false);
         defer api.free(y_smat);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, y_dec)), std.mem.sliceAsBytes(try api.data(f32, y_smat)));
+    }
+}
+
+test "mistral5 lossless non-NAX smat scale boundaries, neighbor invariance and finite decode overflow" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const device = @import("sushi_device");
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+
+    const l: usize = 64;
+    const h_dim: usize = 64;
+    const blocks_w1 = l / 32;
+    const blocks_w2 = h_dim / 32;
+    var w1_bytes: [h_dim * (l / 2)]u8 = @splat(0x22); // 1.0 everywhere
+    var w2_bytes: [l * (h_dim / 2)]u8 = @splat(0x22);
+    // Row 0 has a large first block followed by four small K=8 contributions.
+    @memset(w2_bytes[16..32], 0);
+    for (0..4) |j| w2_bytes[16 + 4 * j] = 1;
+    for (40..44) |row| {
+        @memset(w2_bytes[row * 32 ..][0..16], if (row % 2 == 0) 0x11 else 0x99);
+        @memset(w2_bytes[row * 32 + 16 ..][0..16], 0);
+    }
+    const w1 = try api.newData(&w1_bytes, &.{w1_bytes.len}, .uint8);
+    defer api.free(w1);
+    const w2 = try api.newData(&w2_bytes, &.{w2_bytes.len}, .uint8);
+    defer api.free(w2);
+    const zero1 = try api.newData(&[_]u32{0}, &.{1}, .uint32);
+    defer api.free(zero1);
+    const widths = try api.newData(&[_]u32{h_dim}, &.{1}, .uint32);
+    defer api.free(widths);
+    const modes = try api.newData(&[_]u8{0}, &.{1}, .uint8);
+    defer api.free(modes);
+    var raw1_buf: [h_dim * blocks_w1]u8 = @splat(125);
+    // Mix OOB exponents: 0 (2^-127), 90 (2^-37), 145 (2^+18) in SG0, and 255 (NaN) on row 63 in SG1.
+    raw1_buf[0] = 0;
+    raw1_buf[2] = 90;
+    raw1_buf[4] = 145;
+    raw1_buf[63 * blocks_w1] = 255;
+    var raw2_buf: [l * blocks_w2]u8 = @splat(125);
+    raw2_buf[0] = 139;
+    raw2_buf[1] = 127;
+    raw2_buf[4 * blocks_w2] = 1; // 2^-126 in the independent decode overflow check.
+    for (40..44) |row| raw2_buf[row * blocks_w2] = if (row < 42) 113 else 114;
+    raw2_buf[63 * blocks_w2] = 255;
+    const raw1 = try api.newData(&raw1_buf, &.{raw1_buf.len}, .uint8);
+    defer api.free(raw1);
+    const raw2 = try api.newData(&raw2_buf, &.{raw2_buf.len}, .uint8);
+    defer api.free(raw2);
+    const esc_off = try api.newData(&[_]u32{ 0, 0 }, &.{2}, .uint32);
+    defer api.free(esc_off);
+    const lut = try api.newData(&[_]u8{ 0, 0, 0, 0 }, &.{4}, .uint8);
+    defer api.free(lut);
+    const esc_val = try api.newData(&[_]u8{0}, &.{1}, .uint8);
+    defer api.free(esc_val);
+
+    const ws1 = Scales{ .raw = raw1, .codes = raw1, .scale_mode = modes, .lut = lut, .row_base = raw1, .row_off = zero1, .esc_off = esc_off, .esc_idx = zero1, .esc_val = esc_val };
+    const ws2 = Scales{ .raw = raw2, .codes = raw2, .scale_mode = modes, .lut = lut, .row_base = raw2, .row_off = zero1, .esc_off = esc_off, .esc_idx = zero1, .esc_val = esc_val };
+    const bank = RaggedBank{ .max_h = h_dim, .expert_h = widths, .w1_data = w1, .w2_data = w2, .w1_offs16 = zero1, .w2_offs16 = zero1, .ws1_offs = zero1, .ws2_offs = zero1, .ws1 = ws1, .ws2 = ws2 };
+
+    const t: c_int = 10;
+    var routes: [10]u32 = @splat(0);
+    var x_vals: [10 * l]f32 = @splat(0.25);
+    const ids = try api.newData(&routes, &.{ t, 1 }, .uint32);
+    defer api.free(ids);
+    const x = try api.newData(&x_vals, &.{ t, l }, .float32);
+    defer api.free(x);
+
+    const p_dec = Plan{ .bank = bank, .ids = ids, .l = l, .topk = 1, .rows = t, .limit = 16 };
+    var p_smat = p_dec;
+    p_smat.routes = try mxfp4_nax.sortRoutesWindow(specs[4], ids, 1, 32);
+    defer for (p_smat.routes.?) |r_arr| api.free(r_arr);
+
+    const h_dec = try p_dec.project(x, true);
+    defer api.free(h_dec);
+    const h_smat = try p_smat.project(x, true);
+    defer api.free(h_smat);
+    const h_dec_d = try api.data(u16, h_dec);
+    const h_smat_d = try api.data(u16, h_smat);
+    const slot_perm = try api.data(u32, p_smat.routes.?[0]);
+    for (slot_perm, 0..) |slot, sr| {
+        const exp_r = h_dec_d[@as(usize, slot) * h_dim ..][0..h_dim];
+        const act_r = h_smat_d[sr * h_dim ..][0..h_dim];
+        // Check rows 0..62 bit-exact and row 63 is NaN (exponent 255 sentinel).
+        try std.testing.expectEqualSlices(u16, exp_r[0..63], act_r[0..63]);
+        const f_nan: f32 = @bitCast(@as(u32, act_r[63]) << 16);
+        try std.testing.expect(std.math.isNan(f_nan));
+    }
+
+    // A row-contiguous BF16 view starting two bytes into its backing allocation.
+    var h_vals: [1 + t * h_dim]u16 = @splat(0x3f80);
+    for (0..t) |row| @memset(h_vals[1 + row * h_dim ..][0..32], 0x4300); // 128
+    const base_h = try api.newData(&h_vals, &.{h_vals.len}, .bfloat16);
+    defer api.free(base_h);
+    const slice_h = try api.slice(base_h, &.{1}, &.{h_vals.len}, &.{1});
+    defer api.free(slice_h);
+    const h = try api.reshape(slice_h, &.{ t, h_dim });
+    defer api.free(h);
+    const y = try p_smat.project(h, false);
+    defer api.free(y);
+    const vals = try api.data(f32, y);
+    for (0..t) |row| {
+        const out = vals[row * l ..];
+        try std.testing.expectEqualSlices(f32, &.{ 0.125, -0.125, 0.25, -0.25 }, out[40..44]);
+        try std.testing.expect(std.math.isNan(out[63]));
+    }
+
+    // Only the neighbor's second K-block changes. Row 0 must keep its accumulation order.
+    raw2_buf[3] = 145;
+    const mixed = try api.newData(&raw2_buf, &.{raw2_buf.len}, .uint8);
+    defer api.free(mixed);
+    p_smat.bank.ws2.raw = mixed;
+    const other = try p_smat.project(h, false);
+    defer api.free(other);
+    const mixed_vals = try api.data(f32, other);
+    for (0..t) |row| try std.testing.expectEqual(vals[row * l], mixed_vals[row * l]);
+
+    // The analytical W2 answer is 32 * 2^123 * 2^-126 = 4.
+    for (0..t) |row| {
+        @memset(x_vals[row * l ..][0..32], 0x1p123);
+        @memset(x_vals[row * l + 32 ..][0..32], 0);
+    }
+    const huge = try api.newData(&x_vals, &.{ t, l }, .float32);
+    defer api.free(huge);
+    var grouped = p_dec;
+    grouped.groups = try groupSmall(ids, t, 1);
+    defer api.free(grouped.groups.?);
+    for ([_]Plan{ p_dec, grouped }) |plan| {
+        const out = try plan.project(huge, false);
+        defer api.free(out);
+        const data = try api.data(f32, out);
+        for (0..t) |row| try std.testing.expectEqual(@as(f32, 4), data[row * l + 4]);
     }
 }

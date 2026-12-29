@@ -26,6 +26,7 @@ pub const tests = .{
     @import("mistral5_offload_test.zig"),
     @import("mistral5_vision.zig"),
     @import("mistral5_media.zig"),
+    @import("mistral5_ane.zig"),
     @import("metallib.zig"),
 };
 

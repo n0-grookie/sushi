@@ -17,6 +17,7 @@ const m5_model = @import("mistral5_model.zig");
 const m5_load = @import("mistral5_load.zig");
 const mtp = @import("mistral5_mtp.zig");
 const lossless = @import("mistral5_lossless_kernels.zig");
+const ane_mod = @import("mistral5_ane.zig");
 
 const Trunk = trunk.Trunk;
 const ModelConfig = model_mod.ModelConfig;
@@ -30,6 +31,9 @@ inline fn asModelConst(op: *const ModelOpaque) *const m5_model.Model {
 pub const fns = struct {
     pub fn naxMinRows() c_int {
         return lossless.naxMinRows();
+    }
+    pub fn anePrefillTileRows() u32 {
+        return if (ane_mod.isEnabled()) @intCast(ane_mod.tile_rows) else 0;
     }
     pub fn exactVerifyRows(xfm: *const Trunk) usize {
         return mtp.exactVerifyRows(xfm);

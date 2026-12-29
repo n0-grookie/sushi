@@ -338,10 +338,6 @@ pub const lossless = struct {
     ;
     pub const scale_header = decoder_header ++ "\n" ++ fp4_header;
     pub const fp4_header =
-        \\inline float4 m5_fp4_vec(uint w){
-        \\    ushort4 c=ushort4(w,w>>4,w>>8,w>>12)&ushort4(15);
-        \\    return float4(as_type<half4>(((c&ushort4(7))<<9)|((c&ushort4(8))<<12)))*16384.f;
-        \\}
         \\inline float2 m5_fp4_pair(uint2 c){
         \\    ushort2 u=ushort2(c)&ushort2(15);
         \\    return float2(as_type<half2>(((u&ushort2(7))<<9)|((u&ushort2(8))<<12)))*16384.f;
@@ -349,6 +345,90 @@ pub const lossless = struct {
         \\inline float m5_act(float v,float limit){
         \\    float c=float(bfloat16_t(limit*precise::tanh(float(bfloat16_t(v))/limit)));
         \\    return c<0?0:float(bfloat16_t(c*c));
+        \\}
+        \\inline bfloat16_t m5_act_bf16(float v,float limit){
+        \\    float c=float(bfloat16_t(limit*precise::tanh(float(bfloat16_t(v))/limit)));
+        \\    return c<0?bfloat16_t(0):bfloat16_t(c*c);
+        \\}
+        \\constant half2 M5_FP4_PAIR256[256]={
+        \\  half2(0.0h,0.0h),half2(0.5h,0.0h),half2(1.0h,0.0h),half2(1.5h,0.0h),half2(2.0h,0.0h),half2(3.0h,0.0h),half2(4.0h,0.0h),half2(6.0h,0.0h),
+        \\  half2(-0.0h,0.0h),half2(-0.5h,0.0h),half2(-1.0h,0.0h),half2(-1.5h,0.0h),half2(-2.0h,0.0h),half2(-3.0h,0.0h),half2(-4.0h,0.0h),half2(-6.0h,0.0h),
+        \\  half2(0.0h,0.5h),half2(0.5h,0.5h),half2(1.0h,0.5h),half2(1.5h,0.5h),half2(2.0h,0.5h),half2(3.0h,0.5h),half2(4.0h,0.5h),half2(6.0h,0.5h),
+        \\  half2(-0.0h,0.5h),half2(-0.5h,0.5h),half2(-1.0h,0.5h),half2(-1.5h,0.5h),half2(-2.0h,0.5h),half2(-3.0h,0.5h),half2(-4.0h,0.5h),half2(-6.0h,0.5h),
+        \\  half2(0.0h,1.0h),half2(0.5h,1.0h),half2(1.0h,1.0h),half2(1.5h,1.0h),half2(2.0h,1.0h),half2(3.0h,1.0h),half2(4.0h,1.0h),half2(6.0h,1.0h),
+        \\  half2(-0.0h,1.0h),half2(-0.5h,1.0h),half2(-1.0h,1.0h),half2(-1.5h,1.0h),half2(-2.0h,1.0h),half2(-3.0h,1.0h),half2(-4.0h,1.0h),half2(-6.0h,1.0h),
+        \\  half2(0.0h,1.5h),half2(0.5h,1.5h),half2(1.0h,1.5h),half2(1.5h,1.5h),half2(2.0h,1.5h),half2(3.0h,1.5h),half2(4.0h,1.5h),half2(6.0h,1.5h),
+        \\  half2(-0.0h,1.5h),half2(-0.5h,1.5h),half2(-1.0h,1.5h),half2(-1.5h,1.5h),half2(-2.0h,1.5h),half2(-3.0h,1.5h),half2(-4.0h,1.5h),half2(-6.0h,1.5h),
+        \\  half2(0.0h,2.0h),half2(0.5h,2.0h),half2(1.0h,2.0h),half2(1.5h,2.0h),half2(2.0h,2.0h),half2(3.0h,2.0h),half2(4.0h,2.0h),half2(6.0h,2.0h),
+        \\  half2(-0.0h,2.0h),half2(-0.5h,2.0h),half2(-1.0h,2.0h),half2(-1.5h,2.0h),half2(-2.0h,2.0h),half2(-3.0h,2.0h),half2(-4.0h,2.0h),half2(-6.0h,2.0h),
+        \\  half2(0.0h,3.0h),half2(0.5h,3.0h),half2(1.0h,3.0h),half2(1.5h,3.0h),half2(2.0h,3.0h),half2(3.0h,3.0h),half2(4.0h,3.0h),half2(6.0h,3.0h),
+        \\  half2(-0.0h,3.0h),half2(-0.5h,3.0h),half2(-1.0h,3.0h),half2(-1.5h,3.0h),half2(-2.0h,3.0h),half2(-3.0h,3.0h),half2(-4.0h,3.0h),half2(-6.0h,3.0h),
+        \\  half2(0.0h,4.0h),half2(0.5h,4.0h),half2(1.0h,4.0h),half2(1.5h,4.0h),half2(2.0h,4.0h),half2(3.0h,4.0h),half2(4.0h,4.0h),half2(6.0h,4.0h),
+        \\  half2(-0.0h,4.0h),half2(-0.5h,4.0h),half2(-1.0h,4.0h),half2(-1.5h,4.0h),half2(-2.0h,4.0h),half2(-3.0h,4.0h),half2(-4.0h,4.0h),half2(-6.0h,4.0h),
+        \\  half2(0.0h,6.0h),half2(0.5h,6.0h),half2(1.0h,6.0h),half2(1.5h,6.0h),half2(2.0h,6.0h),half2(3.0h,6.0h),half2(4.0h,6.0h),half2(6.0h,6.0h),
+        \\  half2(-0.0h,6.0h),half2(-0.5h,6.0h),half2(-1.0h,6.0h),half2(-1.5h,6.0h),half2(-2.0h,6.0h),half2(-3.0h,6.0h),half2(-4.0h,6.0h),half2(-6.0h,6.0h),
+        \\  half2(0.0h,-0.0h),half2(0.5h,-0.0h),half2(1.0h,-0.0h),half2(1.5h,-0.0h),half2(2.0h,-0.0h),half2(3.0h,-0.0h),half2(4.0h,-0.0h),half2(6.0h,-0.0h),
+        \\  half2(-0.0h,-0.0h),half2(-0.5h,-0.0h),half2(-1.0h,-0.0h),half2(-1.5h,-0.0h),half2(-2.0h,-0.0h),half2(-3.0h,-0.0h),half2(-4.0h,-0.0h),half2(-6.0h,-0.0h),
+        \\  half2(0.0h,-0.5h),half2(0.5h,-0.5h),half2(1.0h,-0.5h),half2(1.5h,-0.5h),half2(2.0h,-0.5h),half2(3.0h,-0.5h),half2(4.0h,-0.5h),half2(6.0h,-0.5h),
+        \\  half2(-0.0h,-0.5h),half2(-0.5h,-0.5h),half2(-1.0h,-0.5h),half2(-1.5h,-0.5h),half2(-2.0h,-0.5h),half2(-3.0h,-0.5h),half2(-4.0h,-0.5h),half2(-6.0h,-0.5h),
+        \\  half2(0.0h,-1.0h),half2(0.5h,-1.0h),half2(1.0h,-1.0h),half2(1.5h,-1.0h),half2(2.0h,-1.0h),half2(3.0h,-1.0h),half2(4.0h,-1.0h),half2(6.0h,-1.0h),
+        \\  half2(-0.0h,-1.0h),half2(-0.5h,-1.0h),half2(-1.0h,-1.0h),half2(-1.5h,-1.0h),half2(-2.0h,-1.0h),half2(-3.0h,-1.0h),half2(-4.0h,-1.0h),half2(-6.0h,-1.0h),
+        \\  half2(0.0h,-1.5h),half2(0.5h,-1.5h),half2(1.0h,-1.5h),half2(1.5h,-1.5h),half2(2.0h,-1.5h),half2(3.0h,-1.5h),half2(4.0h,-1.5h),half2(6.0h,-1.5h),
+        \\  half2(-0.0h,-1.5h),half2(-0.5h,-1.5h),half2(-1.0h,-1.5h),half2(-1.5h,-1.5h),half2(-2.0h,-1.5h),half2(-3.0h,-1.5h),half2(-4.0h,-1.5h),half2(-6.0h,-1.5h),
+        \\  half2(0.0h,-2.0h),half2(0.5h,-2.0h),half2(1.0h,-2.0h),half2(1.5h,-2.0h),half2(2.0h,-2.0h),half2(3.0h,-2.0h),half2(4.0h,-2.0h),half2(6.0h,-2.0h),
+        \\  half2(-0.0h,-2.0h),half2(-0.5h,-2.0h),half2(-1.0h,-2.0h),half2(-1.5h,-2.0h),half2(-2.0h,-2.0h),half2(-3.0h,-2.0h),half2(-4.0h,-2.0h),half2(-6.0h,-2.0h),
+        \\  half2(0.0h,-3.0h),half2(0.5h,-3.0h),half2(1.0h,-3.0h),half2(1.5h,-3.0h),half2(2.0h,-3.0h),half2(3.0h,-3.0h),half2(4.0h,-3.0h),half2(6.0h,-3.0h),
+        \\  half2(-0.0h,-3.0h),half2(-0.5h,-3.0h),half2(-1.0h,-3.0h),half2(-1.5h,-3.0h),half2(-2.0h,-3.0h),half2(-3.0h,-3.0h),half2(-4.0h,-3.0h),half2(-6.0h,-3.0h),
+        \\  half2(0.0h,-4.0h),half2(0.5h,-4.0h),half2(1.0h,-4.0h),half2(1.5h,-4.0h),half2(2.0h,-4.0h),half2(3.0h,-4.0h),half2(4.0h,-4.0h),half2(6.0h,-4.0h),
+        \\  half2(-0.0h,-4.0h),half2(-0.5h,-4.0h),half2(-1.0h,-4.0h),half2(-1.5h,-4.0h),half2(-2.0h,-4.0h),half2(-3.0h,-4.0h),half2(-4.0h,-4.0h),half2(-6.0h,-4.0h),
+        \\  half2(0.0h,-6.0h),half2(0.5h,-6.0h),half2(1.0h,-6.0h),half2(1.5h,-6.0h),half2(2.0h,-6.0h),half2(3.0h,-6.0h),half2(4.0h,-6.0h),half2(6.0h,-6.0h),
+        \\  half2(-0.0h,-6.0h),half2(-0.5h,-6.0h),half2(-1.0h,-6.0h),half2(-1.5h,-6.0h),half2(-2.0h,-6.0h),half2(-3.0h,-6.0h),half2(-4.0h,-6.0h),half2(-6.0h,-6.0h)
+        \\};
+        \\inline float m5_fp4_dot8_fma(uint v,float4 a,float4 d,float acc){
+        \\    half2 w0=M5_FP4_PAIR256[v&255u],w1=M5_FP4_PAIR256[(v>>8)&255u];
+        \\    half2 w2=M5_FP4_PAIR256[(v>>16)&255u],w3=M5_FP4_PAIR256[v>>24];
+        \\    acc=fma(float(w0.x),a.x,acc); acc=fma(float(w0.y),a.y,acc);
+        \\    acc=fma(float(w1.x),a.z,acc); acc=fma(float(w1.y),a.w,acc);
+        \\    acc=fma(float(w2.x),d.x,acc); acc=fma(float(w2.y),d.y,acc);
+        \\    acc=fma(float(w3.x),d.z,acc); acc=fma(float(w3.y),d.w,acc);
+        \\    return acc;
+        \\}
+        \\template<typename X>
+        \\inline void m5_load_x8(const device X* p,bool aligned16,thread float4 &lo,thread float4 &hi){
+        \\    if(aligned16){
+        \\        lo=float4(reinterpret_cast<const device metal::vec<X,4>*>(p)[0]);
+        \\        hi=float4(reinterpret_cast<const device metal::vec<X,4>*>(p)[1]);
+        \\    } else {
+        \\        lo=float4(reinterpret_cast<const device metal::packed_vec<X,4>*>(p)[0]);
+        \\        hi=float4(reinterpret_cast<const device metal::packed_vec<X,4>*>(p)[1]);
+        \\    }
+        \\}
+        \\// Only redo an overflowing unscaled block. 32 * max(FP4) < 256, so
+        \\// pre-scaling by at most 2^-8 gives finite inputs enough headroom.
+        \\template<typename X>
+        \\inline float m5_finish_block(float dot32,uint4 words,const device X* x,float scale,float acc){
+        \\    if(!isfinite(dot32) && scale<1.f){
+        \\        dot32=0.f;
+        \\        for(uint j=0;j<4;j++){
+        \\            const device X *p=x+8*j;
+        \\            float4 a=float4(p[0],p[1],p[2],p[3])*(1.f/256.f);
+        \\            float4 b=float4(p[4],p[5],p[6],p[7])*(1.f/256.f);
+        \\            dot32=m5_fp4_dot8_fma(words[j],a,b,dot32);
+        \\        }
+        \\        scale*=256.f;
+        \\    }
+        \\    return fma(dot32,scale,acc);
+        \\}
+        \\inline float m5_fma_vec8(float4 lo,float4 hi,float4 a,float4 d,float acc){
+        \\    acc=fma(lo.x,a.x,acc); acc=fma(lo.y,a.y,acc);
+        \\    acc=fma(lo.z,a.z,acc); acc=fma(lo.w,a.w,acc);
+        \\    acc=fma(hi.x,d.x,acc); acc=fma(hi.y,d.y,acc);
+        \\    acc=fma(hi.z,d.z,acc); acc=fma(hi.w,d.w,acc);
+        \\    return acc;
+        \\}
+        \\inline void m5_unpack_u32_scaled(uint v,half2 hsc,threadgroup half *dst){
+        \\    *reinterpret_cast<threadgroup half4*>(dst+0)=half4(M5_FP4_PAIR256[v&255u]*hsc,M5_FP4_PAIR256[(v>>8)&255u]*hsc);
+        \\    *reinterpret_cast<threadgroup half4*>(dst+4)=half4(M5_FP4_PAIR256[(v>>16)&255u]*hsc,M5_FP4_PAIR256[v>>24]*hsc);
         \\}
     ;
 
@@ -448,7 +528,8 @@ pub const lossless = struct {
         \\if(tile>=N) return;
         \\// Both projections share each activation load across two rows per lane subgroup (lanes=8 or 16).
         \\uint col=tile+2*((32u/lanes)*simdgroup_index_in_threadgroup+lane/lanes);
-        \\using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
+        \\using X4 = metal::packed_vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
+        \\using OutT = metal::remove_addrspace_t<metal::remove_reference_t<decltype(out[0])>>;
         \\size_t bank=size_t(simd_broadcast_first(offs16[e]))*16;
         \\M5_HOIST_META(scale_ptr);
         \\uint row_c[2]={min(col,N-1),min(col+1,N-1)};
@@ -461,15 +542,11 @@ pub const lossless = struct {
         \\    float2 sum0={};
         \\    #pragma clang loop unroll(disable)
         \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-        \\        uint4 words[2];
-        \\        float sw[2];
-        \\        #pragma unroll
-        \\        for(uint c=0;c<2;c++){
-        \\            uint idx=rblk_c[c]+b;
-        \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
-        \\        }
-        \\        #pragma clang loop unroll(disable)
+        \\        uint4 w0=wb[rblk_c[0]+b],w1=wb[rblk_c[1]+b];
+        \\        float sw0=m5_load_scale(meta,rblk_c[0]+b,pad_c[0],orig_c[0],scale_ptr,esc_idx,esc_val);
+        \\        float sw1=m5_load_scale(meta,rblk_c[1]+b,pad_c[1],orig_c[1],scale_ptr,esc_idx,esc_val);
+        \\        float b0=0.0f,b1=0.0f;
+        \\        #pragma clang loop unroll(full)
         \\        for(uint j=0;j<4;j++){
         \\            float4 a,d;
         \\            if constexpr (sizeof(x[0])==2) {
@@ -482,25 +559,21 @@ pub const lossless = struct {
         \\                    a=float4(act[0]); d=float4(act[1]);
         \\                }
         \\            } else {
-        \\                const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
-        \\                a=float4(act[0]); d=float4(act[1]);
+        \\                m5_load_x8(x+act_off0+32*b+8*j,ACT_ALIGNED16,a,d);
         \\            }
-        \\            #pragma unroll
-        \\            for(uint c=0;c<2;c++){
-        \\                uint v=words[c].x;
-        \\                words[c]=words[c].yzwx;
-        \\                sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
-        \\            }
+        \\            b0=m5_fp4_dot8_fma(w0[j],a,d,b0);
+        \\            b1=m5_fp4_dot8_fma(w1[j],a,d,b1);
         \\        }
+        \\        sum0.x=m5_finish_block(b0,w0,x+act_off0+32*b,sw0,sum0.x);
+        \\        sum0.y=m5_finish_block(b1,w1,x+act_off0+32*b,sw1,sum0.y);
         \\    }
         \\    float2 y=sum0;
         \\    #pragma unroll
         \\    for(ushort i=ushort(lanes>>1);i;i>>=1) y+=simd_shuffle_xor(y,i);
         \\    size_t dst=size_t(slots[0])*(FUSE_ACT?uint(PITCH):N);
         \\    if(lane%lanes==0){
-        \\        #pragma unroll
-        \\        for(uint c=0;c<2;c++) if(col+c<N)
-        \\            out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
+        \\        if(col<N) out[dst+col]=FUSE_ACT?OutT(m5_act_bf16(y.x,as_type<float>(CLAMP))):OutT(y.x);
+        \\        if(col+1<N) out[dst+col+1]=FUSE_ACT?OutT(m5_act_bf16(y.y,as_type<float>(CLAMP))):OutT(y.y);
         \\    }
         \\    return;
         \\}
@@ -512,26 +585,18 @@ pub const lossless = struct {
         \\    float2 sum[width]={};
         \\    #pragma clang loop unroll(disable)
         \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-        \\        uint4 words[2];
-        \\        float sw[2];
-        \\        #pragma unroll
-        \\        for(uint c=0;c<2;c++){
-        \\            uint idx=rblk_c[c]+b;
-        \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
-        \\        }
-        \\        #pragma clang loop unroll(disable)
+        \\        uint4 w0=wb[rblk_c[0]+b],w1=wb[rblk_c[1]+b];
+        \\        float sw0=m5_load_scale(meta,rblk_c[0]+b,pad_c[0],orig_c[0],scale_ptr,esc_idx,esc_val);
+        \\        float sw1=m5_load_scale(meta,rblk_c[1]+b,pad_c[1],orig_c[1],scale_ptr,esc_idx,esc_val);
+        \\        float2 bd[width]={};
+        \\        #pragma clang loop unroll(full)
         \\        for(uint j=0;j<4;j++){
-        \\            float4 lo[2],hi[2];
-        \\            #pragma unroll
-        \\            for(uint c=0;c<2;c++){
-        \\                uint v=words[c].x;
-        \\                words[c]=words[c].yzwx;
-        \\                lo[c]=m5_fp4_vec(v);
-        \\                hi[c]=m5_fp4_vec(v>>16);
-        \\            }
-        \\            #pragma unroll
-        \\            for(uint s=0;s<width;s++) if(s<ns){
+        \\            uint v0=w0[j],v1=w1[j];
+        \\            float4 lo0=float4(float2(M5_FP4_PAIR256[v0&255u]),float2(M5_FP4_PAIR256[(v0>>8)&255u]));
+        \\            float4 hi0=float4(float2(M5_FP4_PAIR256[(v0>>16)&255u]),float2(M5_FP4_PAIR256[v0>>24]));
+        \\            float4 lo1=float4(float2(M5_FP4_PAIR256[v1&255u]),float2(M5_FP4_PAIR256[(v1>>8)&255u]));
+        \\            float4 hi1=float4(float2(M5_FP4_PAIR256[(v1>>16)&255u]),float2(M5_FP4_PAIR256[v1>>24]));
+        \\            for(uint s=0;s<ns;s++){
         \\                float4 a,d;
         \\                if constexpr (sizeof(x[0])==2) {
         \\                    if(ACT_ALIGNED16){
@@ -543,25 +608,25 @@ pub const lossless = struct {
         \\                        a=float4(act[0]); d=float4(act[1]);
         \\                    }
         \\                } else {
-        \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
-        \\                    a=float4(act[0]); d=float4(act[1]);
+        \\                    m5_load_x8(x+act_off[s]+32*b+8*j,ACT_ALIGNED16,a,d);
         \\                }
-        \\                #pragma unroll
-        \\                for(uint c=0;c<2;c++)
-        \\                    sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+        \\                bd[s].x=m5_fma_vec8(lo0,hi0,a,d,bd[s].x);
+        \\                bd[s].y=m5_fma_vec8(lo1,hi1,a,d,bd[s].y);
         \\            }
         \\        }
+        \\        for(uint s=0;s<ns;s++){
+        \\            sum[s].x=m5_finish_block(bd[s].x,w0,x+act_off[s]+32*b,sw0,sum[s].x);
+        \\            sum[s].y=m5_finish_block(bd[s].y,w1,x+act_off[s]+32*b,sw1,sum[s].y);
+        \\        }
         \\    }
-        \\    #pragma unroll
-        \\    for(uint s=0;s<width;s++) if(s<ns){
+        \\    for(uint s=0;s<ns;s++){
         \\        float2 y=sum[s];
         \\        #pragma unroll
         \\        for(ushort i=ushort(lanes>>1);i;i>>=1) y+=simd_shuffle_xor(y,i);
         \\        size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N);
         \\        if(lane%lanes==0){
-        \\            #pragma unroll
-        \\            for(uint c=0;c<2;c++) if(col+c<N)
-        \\                out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
+        \\            if(col<N) out[dst+col]=FUSE_ACT?OutT(m5_act_bf16(y.x,as_type<float>(CLAMP))):OutT(y.x);
+        \\            if(col+1<N) out[dst+col+1]=FUSE_ACT?OutT(m5_act_bf16(y.y,as_type<float>(CLAMP))):OutT(y.y);
         \\        }
         \\    }
         \\}
@@ -626,9 +691,14 @@ pub const lossless = struct {
 
     pub const mix_source = mxfp4_nax.mix_source;
 
-    // 64x64x32 tile (4x2 SIMD groups, 16x32 each) with 256-thread cooperative MXFP4
+    // 32x64x32 tile (2 SIMD groups, 32x32 each) with 64-thread cooperative MXFP4
     // unpack into padded TG memory. Keep the UE8M0 exponent outside the half matrix.
+    pub const smat_window_rows = 32;
+    comptime {
+        if (smat_window_rows != 4 * 8) @compileError("smat supports four 8-row matrix fragments");
+    }
     pub const smat_source =
+        \\constexpr uint WS=32;
         \\uint win=3*threadgroup_position_in_grid.y,live=simd_broadcast_first(windows[win+2]);
         \\if(!live) return;
         \\uint e=simd_broadcast_first(windows[win]),start=simd_broadcast_first(windows[win+1]);
@@ -638,104 +708,119 @@ pub const lossless = struct {
         \\if(tile>=N) return;
         \\uint tid=thread_index_in_threadgroup,lane=thread_index_in_simdgroup;
         \\uint sg=simdgroup_index_in_threadgroup;
-        \\uint sg_m=sg>>1,sg_n=sg&1;
-        \\uint m0=sg_m*16,n_off=sg_n*32;
+        \\uint n_off=sg*32;
         \\uint i=((lane>>2)&4)+((lane>>1)&3),j=((lane>>1)&4)+2*(lane&1);
-        \\uint r0=start+min(m0+i,live-1);
-        \\uint r1=start+min(m0+8+i,live-1);
-        \\bool has_m1=(m0+8)<live;
+        \\// K and PITCH are multiples of 32 elements, so a 16B-aligned base keeps every activation load 16B-aligned.
+        \\const bool x_al16=(reinterpret_cast<size_t>(x)&15u)==0u;
+        \\using OutT = metal::remove_addrspace_t<metal::remove_reference_t<decltype(out[0])>>;
         \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
-        \\constexpr uint W_STRIDE=40;
-        \\alignas(16) threadgroup half w_tg[64][W_STRIDE];
-        \\alignas(16) threadgroup half a_tg[64][W_STRIDE];
+        \\alignas(16) threadgroup half w_tg[64][WS];
+        \\alignas(16) threadgroup half a_tg[32][WS];
         \\alignas(8) threadgroup float sw_tg[64];
+        \\threadgroup uint oob_sg[2];
         \\M5_HOIST_META(scale_ptr);
-        \\uint wr_l=tid>>2,w_chunk=tid&3,wr_w=tile+wr_l;
-        \\uint route=start+min(wr_l,live-1);
-        \\size_t a=FUSE_ACT?size_t(slots[route]/uint(TOPK))*K:size_t(route)*uint(PITCH);
-        \\uint wr_s=tile+tid;
-        \\uint padding=meta.mode==2?wr_s*((4-blocks%4)%4):0;
-        \\uint origin=tid<64 && blocks && meta.mode==2 && wr_s<N?row_base[meta.roff+wr_s]:0;
-        \\const device uint *w_ptr=reinterpret_cast<const device uint*>(bank+size_t(wr_w)*(K/2)+w_chunk*4);
-        \\uint col_k=w_chunk*8;
-        \\uint cur_word=0u;
-        \\float cur_sw=0.0f;
-        \\half4 ac0,ac1;
-        \\if(blocks>0){
-        \\    if(wr_w<N) cur_word=w_ptr[0];
-        \\    if(tid<64 && wr_s<N)
-        \\        cur_sw=m5_load_scale(meta,wr_s*blocks,padding,origin,scale_ptr,esc_idx,esc_val);
-        \\    float4 lo=clamp(*reinterpret_cast<const device float4*>(x+a+col_k),float4(-65504.0f),float4(65504.0f));
-        \\    float4 hi=clamp(*reinterpret_cast<const device float4*>(x+a+col_k+4),float4(-65504.0f),float4(65504.0f));
-        \\    ac0=half4(lo); ac1=half4(hi);
+        \\uint wr_row=tile+tid;
+        \\uint pad=meta.mode==2?wr_row*((4-blocks%4)%4):0u;
+        \\uint orig=blocks && meta.mode==2 && wr_row<N?row_base[meta.roff+wr_row]:0u;
+        \\const device uint4 *wp=reinterpret_cast<const device uint4*>(bank+size_t(wr_row)*(K/2));
+        \\uint a_c=(tid&3)*8,a_r0=tid>>2;
+        \\uint rt0=start+min(a_r0,live-1),rt1=start+min(a_r0+16,live-1);
+        \\size_t a_off0=FUSE_ACT?size_t(slots[rt0]/uint(TOPK))*K:size_t(rt0)*uint(PITCH);
+        \\size_t a_off1=FUSE_ACT?size_t(slots[rt1]/uint(TOPK))*K:size_t(rt1)*uint(PITCH);
+        \\uint m_blks=(live+7)>>3;
+        \\#define M5_SMAT_RUN(MB) \
+        \\{ \
+        \\    simdgroup_float8x8 acc[MB][4]; \
+        \\    _Pragma("clang loop unroll(full)") \
+        \\    for(uint m=0;m<MB;m++) for(uint v=0;v<4;v++) \
+        \\        acc[m][v]=make_filled_simdgroup_matrix<float,8,8>(0.0f); \
+        \\    for(uint k=0;k<blocks;k++){ \
+        \\        bool in_n=wr_row<N; \
+        \\        uint4 cw=in_n?wp[k]:uint4(0); \
+        \\        uchar exp_u=in_n?(!meta.mode?scale_ptr[size_t(wr_row*blocks+k)] \
+        \\            :m5_decode_ue8m0_scale_hoisted(meta,wr_row*blocks+k,pad,orig,scale_ptr,scale_ptr,esc_idx,esc_val)):127; \
+        \\        bool outside=in_n && (exp_u<114u || exp_u>139u); \
+        \\        bool my_oob=simd_any(outside); \
+        \\        if(lane==0) oob_sg[sg]=uint(my_oob); \
+        \\        half2 hsc=outside?half2(1.0h):half2(as_type<half>(ushort((int(exp_u)-112)<<10))); \
+        \\        m5_unpack_u32_scaled(cw.x,hsc,&w_tg[tid][0]); \
+        \\        m5_unpack_u32_scaled(cw.y,hsc,&w_tg[tid][8]); \
+        \\        m5_unpack_u32_scaled(cw.z,hsc,&w_tg[tid][16]); \
+        \\        m5_unpack_u32_scaled(cw.w,hsc,&w_tg[tid][24]); \
+        \\        if(my_oob) sw_tg[tid]=outside?m5_scale(exp_u):1.0f; \
+        \\        { \
+        \\            float4 lo,hi; m5_load_x8(x+a_off0+k*32+a_c,x_al16,lo,hi); \
+        \\            *reinterpret_cast<threadgroup half4*>(&a_tg[a_r0][a_c+0])=half4(clamp(lo,-65504.0f,65504.0f)); \
+        \\            *reinterpret_cast<threadgroup half4*>(&a_tg[a_r0][a_c+4])=half4(clamp(hi,-65504.0f,65504.0f)); \
+        \\        } \
+        \\        if(MB>2){ \
+        \\            float4 lo,hi; m5_load_x8(x+a_off1+k*32+a_c,x_al16,lo,hi); \
+        \\            *reinterpret_cast<threadgroup half4*>(&a_tg[a_r0+16][a_c+0])=half4(clamp(lo,-65504.0f,65504.0f)); \
+        \\            *reinterpret_cast<threadgroup half4*>(&a_tg[a_r0+16][a_c+4])=half4(clamp(hi,-65504.0f,65504.0f)); \
+        \\        } \
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        \\        if(tile+n_off<N){ \
+        \\            if(!oob_sg[sg]){ \
+        \\                _Pragma("clang loop unroll(full)") \
+        \\                for(uint u=0;u<4;u++){ \
+        \\                    simdgroup_matrix<half,8,8> left[MB]; \
+        \\                    _Pragma("clang loop unroll(full)") \
+        \\                    for(uint m=0;m<MB;m++) simdgroup_load(left[m],&a_tg[m*8][u*8],WS); \
+        \\                    _Pragma("clang loop unroll(full)") \
+        \\                    for(uint v=0;v<4;v++){ \
+        \\                        simdgroup_matrix<half,8,8> right; \
+        \\                        simdgroup_load(right,&w_tg[n_off+v*8][u*8],WS,ulong2(0,0),true); \
+        \\                        _Pragma("clang loop unroll(full)") \
+        \\                        for(uint m=0;m<MB;m++) \
+        \\                            simdgroup_multiply_accumulate(acc[m][v],left[m],right,acc[m][v]); \
+        \\                    } \
+        \\                } \
+        \\            } else { \
+        \\                _Pragma("clang loop unroll(full)") \
+        \\                for(uint v=0;v<4;v++){ \
+        \\                    float2 sc=float2(sw_tg[n_off+v*8+j],sw_tg[n_off+v*8+j+1]); \
+        \\                    _Pragma("clang loop unroll(full)") \
+        \\                    for(uint m=0;m<MB;m++){ \
+        \\                        float2 prior=float2(acc[m][v].thread_elements()[0],acc[m][v].thread_elements()[1]); \
+        \\                        simdgroup_float8x8 tmp=make_filled_simdgroup_matrix<float,8,8>(0.0f); \
+        \\                        _Pragma("clang loop unroll(full)") \
+        \\                        for(uint u=0;u<4;u++){ \
+        \\                            simdgroup_matrix<half,8,8> lf,rg; \
+        \\                            simdgroup_load(lf,&a_tg[m*8][u*8],WS); \
+        \\                            simdgroup_load(rg,&w_tg[n_off+v*8][u*8],WS,ulong2(0,0),true); \
+        \\                            simdgroup_multiply_accumulate(acc[m][v],lf,rg,acc[m][v]); \
+        \\                            simdgroup_multiply_accumulate(tmp,lf,rg,tmp); \
+        \\                        } \
+        \\                        if(sc.x!=1.f) acc[m][v].thread_elements()[0]=fma(tmp.thread_elements()[0],sc.x,prior.x); \
+        \\                        if(sc.y!=1.f) acc[m][v].thread_elements()[1]=fma(tmp.thread_elements()[1],sc.y,prior.y); \
+        \\                    } \
+        \\                } \
+        \\            } \
+        \\        } \
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        \\    } \
+        \\    if(tile+n_off<N){ \
+        \\        _Pragma("clang loop unroll(full)") \
+        \\        for(uint m=0;m<MB;m++) if(m*8+i<live){ \
+        \\            uint rr=start+m*8+i; \
+        \\            size_t dst=FUSE_ACT?size_t(rr)*uint(PITCH):size_t(slots[rr])*N; \
+        \\            _Pragma("clang loop unroll(full)") \
+        \\            for(uint v=0;v<4;v++){ \
+        \\                float2 vals=float2(acc[m][v].thread_elements()[0],acc[m][v].thread_elements()[1]); \
+        \\                _Pragma("clang loop unroll(full)") \
+        \\                for(uint t=0;t<2;t++){ \
+        \\                    uint col=tile+n_off+8*v+j+t; \
+        \\                    if(col<N) out[dst+col]=FUSE_ACT?OutT(m5_act_bf16(vals[t],as_type<float>(CLAMP))):OutT(vals[t]); \
+        \\                } \
+        \\            } \
+        \\        } \
+        \\    } \
         \\}
-        \\float2 acc0[4]={},acc1[4]={};
-        \\for(uint k=0;k<blocks;k++){
-        \\    half4 h0=half4(m5_fp4_vec(cur_word));
-        \\    half4 h1=half4(m5_fp4_vec(cur_word>>16));
-        \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k])=h0;
-        \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k+4])=h1;
-        \\    *reinterpret_cast<threadgroup half4*>(&a_tg[wr_l][col_k])=ac0;
-        \\    *reinterpret_cast<threadgroup half4*>(&a_tg[wr_l][col_k+4])=ac1;
-        \\    if(tid<64) sw_tg[tid]=cur_sw;
-        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    if(k+1<blocks){
-        \\        if(wr_w<N) cur_word=w_ptr[(k+1)*4];
-        \\        if(tid<64 && wr_s<N)
-        \\            cur_sw=m5_load_scale(meta,wr_s*blocks+k+1,padding,origin,scale_ptr,esc_idx,esc_val);
-        \\        float4 lo=clamp(*reinterpret_cast<const device float4*>(x+a+(k+1)*32+col_k),float4(-65504.0f),float4(65504.0f));
-        \\        float4 hi=clamp(*reinterpret_cast<const device float4*>(x+a+(k+1)*32+col_k+4),float4(-65504.0f),float4(65504.0f));
-        \\        ac0=half4(lo); ac1=half4(hi);
-        \\    }
-        \\    if(m0<live && tile+n_off<N){
-        \\        simdgroup_float8x8 sum0[4],sum1[4];
-        \\        #pragma clang loop unroll(full)
-        \\        for(uint v=0;v<4;v++){
-        \\            sum0[v]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
-        \\            sum1[v]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
-        \\        }
-        \\        #pragma clang loop unroll(disable)
-        \\        for(uint u=0;u<4;u++){
-        \\            simdgroup_matrix<half,8,8> left0,left1;
-        \\            simdgroup_load(left0,&a_tg[m0][u*8],W_STRIDE);
-        \\            if(has_m1) simdgroup_load(left1,&a_tg[m0+8][u*8],W_STRIDE);
-        \\            #pragma clang loop unroll(full)
-        \\            for(uint v=0;v<4;v++){
-        \\                simdgroup_matrix<half,8,8> right;
-        \\                simdgroup_load(right,&w_tg[n_off+v*8][u*8],W_STRIDE,ulong2(0,0),true);
-        \\                simdgroup_multiply_accumulate(sum0[v],left0,right,sum0[v]);
-        \\                if(has_m1) simdgroup_multiply_accumulate(sum1[v],left1,right,sum1[v]);
-        \\            }
-        \\        }
-        \\        #pragma clang loop unroll(full)
-        \\        for(uint v=0;v<4;v++){
-        \\            float2 scales=float2(sw_tg[n_off+v*8+j],sw_tg[n_off+v*8+j+1]);
-        \\            acc0[v]=fma(float2(sum0[v].thread_elements()[0],sum0[v].thread_elements()[1]),scales,acc0[v]);
-        \\            if(has_m1) acc1[v]=fma(float2(sum1[v].thread_elements()[0],sum1[v].thread_elements()[1]),scales,acc1[v]);
-        \\        }
-        \\    }
-        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\}
-        \\if(m0<live && tile+n_off<N){
-        \\    #pragma clang loop unroll(full)
-        \\    for(uint ri=0;ri<2;ri++){
-        \\        if(m0+ri*8+i<live){
-        \\            uint rr=ri?r1:r0;
-        \\            size_t dst=FUSE_ACT?size_t(rr)*uint(PITCH):size_t(slots[rr])*N;
-        \\            #pragma clang loop unroll(full)
-        \\            for(uint v=0;v<4;v++){
-        \\                #pragma clang loop unroll(full)
-        \\                for(uint t=0;t<2;t++){
-        \\                    uint col=tile+n_off+8*v+j+t;
-        \\                    if(col<N){
-        \\                        float y=ri?acc1[v][t]:acc0[v][t];
-        \\                        out[dst+col]=FUSE_ACT?m5_act(y,as_type<float>(CLAMP)):y;
-        \\                    }
-        \\                }
-        \\            }
-        \\        }
-        \\    }
-        \\}
+        \\if(m_blks==1) M5_SMAT_RUN(1)
+        \\else if(m_blks==2) M5_SMAT_RUN(2)
+        \\else if(m_blks==3) M5_SMAT_RUN(3)
+        \\else M5_SMAT_RUN(4)
+        \\#undef M5_SMAT_RUN
     ;
 
     pub const bank_inputs = [_]custom.InputSlot{
@@ -750,8 +835,12 @@ pub const lossless = struct {
     };
 
     const decode_x: custom.InputSlot = .{ .name = "x", .ty = .{ .param = "X" } };
-    const decode_params = params ++ &[_]custom.ParamSpec{
+    const decode_out: custom.OutputSlot = .{ .name = "out", .ty = .{ .param = "Out" } };
+    const smat_params = params ++ &[_]custom.ParamSpec{
         .{ .name = "X", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
+        .{ .name = "Out", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
+    };
+    const decode_params = smat_params ++ &[_]custom.ParamSpec{
         .{ .name = "ACT_ALIGNED16", .kind = .fc_bool },
         .{ .name = "LANES", .kind = .fc_int, .ints = &.{ 8, 16 } },
     };
@@ -762,7 +851,7 @@ pub const lossless = struct {
             .header = scale_header,
             .source = decode_source,
             .inputs = &(bank_inputs ++ .{ decode_x, input("ids", .uint32) }),
-            .outputs = &.{output("out", .float32)},
+            .outputs = &.{decode_out},
             .params = decode_params,
         },
         .{
@@ -778,9 +867,9 @@ pub const lossless = struct {
             .name = "m5_mxfp4_ragged_smat_gemm",
             .header = scale_header,
             .source = smat_source,
-            .inputs = &(bank_inputs ++ .{ input("x", .float32), input("slots", .uint32), input("windows", .uint32) }),
-            .outputs = &.{output("out", .float32)},
-            .params = params,
+            .inputs = &(bank_inputs ++ .{ decode_x, input("slots", .uint32), input("windows", .uint32) }),
+            .outputs = &.{decode_out},
+            .params = smat_params,
         },
         mxfp4_nax.quantSpec("m5_mxfp4_ragged_quant_act_i8"),
         mxfp4_nax.sortSpec("m5_mxfp4_ragged_sort_routes"),
@@ -798,7 +887,7 @@ pub const lossless = struct {
             .header = scale_header,
             .source = grouped_source,
             .inputs = &(bank_inputs ++ .{ decode_x, input("groups", .uint32) }),
-            .outputs = &.{output("out", .float32)},
+            .outputs = &.{decode_out},
             .params = decode_params,
         },
     };
@@ -1495,34 +1584,25 @@ pub const wide_res = struct {
         \\const float mf = as_type<float>(MAX_FORGET);
         \\threadgroup float partial_x[24];
         \\threadgroup float partial_y[24];
-        \\float w0 = 0.f, w1 = 0.f, w2 = 0.f, r0 = 0.f, r1 = 0.f, r2 = 0.f;
-        \\float2 g0 = float2(0.f), g1 = float2(0.f), g2 = float2(0.f);
-        \\if (lane == 0u) {
-        \\  w0 = 2.f / (1.f + metal::precise::exp(-wr[0]));
-        \\  w1 = 2.f / (1.f + metal::precise::exp(-wr[1]));
-        \\  w2 = 2.f / (1.f + metal::precise::exp(-wr[2]));
-        \\  r0 = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[0])), 1.f);
-        \\  r1 = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[1])), 1.f);
-        \\  r2 = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[2])), 1.f);
-        \\  g0.x = 1.f / (1.f + metal::precise::exp(-logits[0]));
-        \\  g1.x = 1.f / (1.f + metal::precise::exp(-logits[1]));
-        \\  g2.x = 1.f / (1.f + metal::precise::exp(-logits[2]));
-        \\  if (DUAL) {
-        \\    g0.y = 1.f / (1.f + metal::precise::exp(-logits2[0]));
-        \\    g1.y = 1.f / (1.f + metal::precise::exp(-logits2[1]));
-        \\    g2.y = 1.f / (1.f + metal::precise::exp(-logits2[2]));
-        \\  }
+        \\float pval = 0.f;
+        \\if (lane < (DUAL ? 12u : 9u)) {
+        \\  float u = (lane < 3u) ? wr[lane] : ((lane < 6u) ? -ret[lane - 3u] : ((lane < 9u) ? logits[lane - 6u] : logits2[lane - 9u]));
+        \\  bool big_neg = (u <= -88.7f);
+        \\  float e = metal::precise::exp(big_neg ? u : -u);
+        \\  float den = 1.f + e;
+        \\  float sig = big_neg ? (e / den) : (1.f / den);
+        \\  pval = (lane < 3u) ? (big_neg ? (2.f * sig) : (2.f / den)) : ((lane < 6u) ? fma(-mf, sig, 1.f) : sig);
         \\}
-        \\w0 = metal::simd_broadcast(w0, ushort(0));
-        \\w1 = metal::simd_broadcast(w1, ushort(0));
-        \\w2 = metal::simd_broadcast(w2, ushort(0));
-        \\r0 = metal::simd_broadcast(r0, ushort(0));
-        \\r1 = metal::simd_broadcast(r1, ushort(0));
-        \\r2 = metal::simd_broadcast(r2, ushort(0));
+        \\const float w0 = metal::simd_broadcast(pval, ushort(0));
+        \\const float w1 = metal::simd_broadcast(pval, ushort(1));
+        \\const float w2 = metal::simd_broadcast(pval, ushort(2));
+        \\const float r0 = metal::simd_broadcast(pval, ushort(3));
+        \\const float r1 = metal::simd_broadcast(pval, ushort(4));
+        \\const float r2 = metal::simd_broadcast(pval, ushort(5));
         \\float2 g[3] = {
-        \\  metal::simd_broadcast(g0, ushort(0)),
-        \\  metal::simd_broadcast(g1, ushort(0)),
-        \\  metal::simd_broadcast(g2, ushort(0)),
+        \\  float2(metal::simd_broadcast(pval, ushort(6)), DUAL ? metal::simd_broadcast(pval, ushort(9)) : 0.f),
+        \\  float2(metal::simd_broadcast(pval, ushort(7)), DUAL ? metal::simd_broadcast(pval, ushort(10)) : 0.f),
+        \\  float2(metal::simd_broadcast(pval, ushort(8)), DUAL ? metal::simd_broadcast(pval, ushort(11)) : 0.f),
         \\};
         \\const uint threads = ((D & 3) == 0) ? (D <= 1024 ? 256u : (D <= 2048 ? 512u : 768u)) : (D > 4096 ? 512u : 256u);
         \\const bool extra0 = (ROT_EXTRA & 1) != 0;
@@ -1603,7 +1683,7 @@ pub const wide_res = struct {
         \\    return;
         \\  }
         \\  #pragma clang loop unroll(full)
-        \\  for (uint j=0; j<3; ++j) {
+        \\  for (uint j=0; j<((D <= 6144) ? 2u : 3u); ++j) {
         \\    const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
         \\    if (i_sz >= d4_sz) continue;
         \\    float4 u = float4(u4[u_base4 + i_sz]);
@@ -1669,7 +1749,7 @@ pub const wide_res = struct {
         \\  const size_t out_row = row * d4_sz;
         \\  const size_t out_row_e0 = extra0 ? (row + slot_extra0 * n_rows) * d4_sz : 0u;
         \\  #pragma clang loop unroll(full)
-        \\  for (uint j=0; j<3; ++j) {
+        \\  for (uint j=0; j<((D <= 6144) ? 2u : 3u); ++j) {
         \\    const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
         \\    if (i_sz >= d4_sz) continue;
         \\    const uint i4 = uint(i_sz) * 4u;
@@ -1684,7 +1764,7 @@ pub const wide_res = struct {
         \\    const size_t out_row2 = (row + n_rows) * d4_sz;
         \\    const size_t out_row_e1 = extra1 ? (row + slot_extra1 * n_rows) * d4_sz : 0u;
         \\    #pragma clang loop unroll(full)
-        \\    for (uint j=0; j<3; ++j) {
+        \\    for (uint j=0; j<((D <= 6144) ? 2u : 3u); ++j) {
         \\      const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
         \\      if (i_sz >= d4_sz) continue;
         \\      const uint i4 = uint(i_sz) * 4u;
@@ -4006,6 +4086,61 @@ pub const moe = struct {
         \\inline float m5g_dot8_w(uint4 x,float4 lo,float4 hi){
         \\    return dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
         \\}
+        \\inline __attribute__((always_inline)) float m5g_fma8_s(float acc,uint4 x,float4 w0,float4 w1){
+        \\    float4 x0=float4(as_type<bfloat4>(x.xy)), x1=float4(as_type<bfloat4>(x.zw));
+        \\    float4 p=fma(x1,w1,x0*w0);
+        \\    return acc+((p.x+p.y)+(p.z+p.w));
+        \\}
+        \\template<int BM>
+        \\inline __attribute__((always_inline)) void m5g_sk4_aligned_n(const device bfloat16_t* x0,const device bfloat16_t* g_row,uint K,uint sg,uint lane,threadgroup float (&part)[4][8]){
+        \\    float acc[BM];
+        \\    #pragma clang loop unroll(full)
+        \\    for(int m=0;m<BM;m++) acc[m]=0.f;
+        \\    for(uint k=(sg*32u+lane)*8u;k<K;k+=1024u){
+        \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
+        \\        float4 w0=float4(as_type<bfloat4>(w.xy)), w1=float4(as_type<bfloat4>(w.zw));
+        \\        #pragma clang loop unroll(full)
+        \\        for(int m=0;m<BM;m++){
+        \\            uint4 xv=*reinterpret_cast<const device uint4*>(x0+size_t(m)*K+k);
+        \\            acc[m]=m5g_fma8_s(acc[m],xv,w0,w1);
+        \\        }
+        \\    }
+        \\    #pragma clang loop unroll(full)
+        \\    for(int m=0;m<BM;m++){
+        \\        float s=simd_sum(acc[m]);
+        \\        if(!lane) part[sg][m]=s;
+        \\    }
+        \\}
+        \\inline __attribute__((always_inline)) void m5g_sk4_expert(const device bfloat16_t* x0,const device bfloat16_t* g_row,uint K,uint n,uint sg,uint lane,threadgroup float (&part)[4][8]){
+        \\    const bool fast16=!(K&7u) && (((reinterpret_cast<size_t>(x0)|reinterpret_cast<size_t>(g_row))&15u)==0u);
+        \\    if(fast16){
+        \\        if(n==1u) m5g_sk4_aligned_n<1>(x0,g_row,K,sg,lane,part);
+        \\        else if(n==2u) m5g_sk4_aligned_n<2>(x0,g_row,K,sg,lane,part);
+        \\        else if(n==3u) m5g_sk4_aligned_n<3>(x0,g_row,K,sg,lane,part);
+        \\        else if(n==4u) m5g_sk4_aligned_n<4>(x0,g_row,K,sg,lane,part);
+        \\        else if(n==5u) m5g_sk4_aligned_n<5>(x0,g_row,K,sg,lane,part);
+        \\        else if(n==6u) m5g_sk4_aligned_n<6>(x0,g_row,K,sg,lane,part);
+        \\        else if(n==7u) m5g_sk4_aligned_n<7>(x0,g_row,K,sg,lane,part);
+        \\        else m5g_sk4_aligned_n<8>(x0,g_row,K,sg,lane,part);
+        \\    } else {
+        \\        float acc[8];
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint m=0;m<8u;m++) acc[m]=0.f;
+        \\        for(uint k=(sg*32u+lane)*4u;k<K;k+=512u){
+        \\            float4 w=float4(g_row[k],g_row[k+1u],g_row[k+2u],g_row[k+3u]);
+        \\            for(uint m=0;m<n;m++){
+        \\                const device bfloat16_t* xm=x0+size_t(m)*K+k;
+        \\                float4 xv=float4(xm[0],xm[1],xm[2],xm[3]);
+        \\                float4 p=xv*w;
+        \\                acc[m]+=(p.x+p.y)+(p.z+p.w);
+        \\            }
+        \\        }
+        \\        for(uint m=0;m<n;m++){
+        \\            float s=simd_sum(acc[m]);
+        \\            if(!lane) part[sg][m]=s;
+        \\        }
+        \\    }
+        \\}
         \\inline float m5g_dot8(uint4 x,uint4 w){
         \\    return m5g_dot8_w(x,float4(as_type<bfloat4>(w.xy)),float4(as_type<bfloat4>(w.zw)));
         \\}
@@ -4248,142 +4383,11 @@ pub const moe = struct {
         \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
         \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*8u;
         \\uint n=min(8u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
-        \\if(sg>=n) return;
-        \\const device bfloat16_t* g_row=gate+size_t(e)*K;
-        \\const device bfloat16_t* x_base=shortcut+size_t(t+sg)*K;
-        \\float a0=0.f, a1=0.f;
-        \\bool second=sg+4u<n;
-        \\if(!(K&7u)) {
-        \\    const bool aligned16=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u);
-        \\    if(aligned16) {
-        \\        if(n==1u) {
-        \\            float acc0=0.f, acc1=0.f;
-        \\            uint k=lane*8u;
-        \\            for(;k+768u<K;k+=1024u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
-        \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
-        \\                uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
-        \\                uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
-        \\                uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
-        \\                acc0+=m5g_dot8(x0,w0);
-        \\                acc1+=m5g_dot8(x1,w1);
-        \\                acc0+=m5g_dot8(x2,w2);
-        \\                acc1+=m5g_dot8(x3,w3);
-        \\            }
-        \\            for(;k+256u<K;k+=512u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks), x0=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u), x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                acc0+=m5g_dot8(x0,w0);
-        \\                acc1+=m5g_dot8(x1,w1);
-        \\            }
-        \\            for(;k<K;k+=256u) {
-        \\                const size_t ks=size_t(k);
-        \\                acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
-        \\            }
-        \\            float y=simd_sum(acc0+acc1);
-        \\            if(!lane) logits[size_t(t)*E+e]=y;
-        \\            return;
-        \\        }
-        \\        if(!second) {
-        \\            uint k=lane*8u;
-        \\            for(;k+768u<K;k+=1024u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
-        \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
-        \\                uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
-        \\                uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
-        \\                uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
-        \\                a0+=m5g_dot8(x0,w0);
-        \\                a0+=m5g_dot8(x1,w1);
-        \\                a0+=m5g_dot8(x2,w2);
-        \\                a0+=m5g_dot8(x3,w3);
-        \\            }
-        \\            for(;k<K;k+=256u) {
-        \\                const size_t ks=size_t(k);
-        \\                a0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
-        \\            }
-        \\        } else {
-        \\            const device bfloat16_t* x1_base=x_base+size_t(4u)*K;
-        \\            uint k=lane*8u;
-        \\            for(;k+256u<K;k+=512u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
-        \\                uint4 x00=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                uint4 x01=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                uint4 x10=*reinterpret_cast<const device uint4*>(x1_base+ks);
-        \\                uint4 x11=*reinterpret_cast<const device uint4*>(x1_base+ks+256u);
-        \\                float4 lo0=float4(as_type<bfloat4>(w0.xy)), hi0=float4(as_type<bfloat4>(w0.zw));
-        \\                float4 lo1=float4(as_type<bfloat4>(w1.xy)), hi1=float4(as_type<bfloat4>(w1.zw));
-        \\                a0+=m5g_dot8_w(x00,lo0,hi0);
-        \\                a1+=m5g_dot8_w(x10,lo0,hi0);
-        \\                a0+=m5g_dot8_w(x01,lo1,hi1);
-        \\                a1+=m5g_dot8_w(x11,lo1,hi1);
-        \\            }
-        \\            for(;k<K;k+=256u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-        \\                a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+ks),lo,hi);
-        \\                a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x1_base+ks),lo,hi);
-        \\            }
-        \\        }
-        \\    } else {
-        \\        if(n==1u) {
-        \\            float acc0=0.f, acc1=0.f;
-        \\            uint k=lane*8u;
-        \\            for(;k+256u<K;k+=512u) {
-        \\                const size_t ks=size_t(k);
-        \\                acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
-        \\                acc1+=m5g_dot8_bf(x_base+ks+256u,g_row+ks+256u);
-        \\            }
-        \\            for(;k<K;k+=256u) {
-        \\                const size_t ks=size_t(k);
-        \\                acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
-        \\            }
-        \\            float y=simd_sum(acc0+acc1);
-        \\            if(!lane) logits[size_t(t)*E+e]=y;
-        \\            return;
-        \\        }
-        \\        for(uint k=lane*8u;k<K;k+=256u) {
-        \\            const size_t ks=size_t(k);
-        \\            const device bfloat16_t* gp=g_row+ks;
-        \\            a0+=m5g_dot8_bf(x_base+ks,gp);
-        \\            if(second) a1+=m5g_dot8_bf(x_base+size_t(4u)*K+ks,gp);
-        \\        }
-        \\    }
-        \\} else {
-        \\    const bool aligned8=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&7u)==0u);
-        \\    if(aligned8) {
-        \\        for(uint k=lane*4u;k<K;k+=128u) {
-        \\            const size_t ks=size_t(k);
-        \\            float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+ks));
-        \\            a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+ks)),w);
-        \\            if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+ks)),w);
-        \\        }
-        \\    } else {
-        \\        for(uint k=lane*4u;k<K;k+=128u) {
-        \\            const size_t ks=size_t(k);
-        \\            const device bfloat16_t* gp=g_row+ks;
-        \\            a0+=m5g_dot4_bf(x_base+ks,gp);
-        \\            if(second) a1+=m5g_dot4_bf(x_base+size_t(4u)*K+ks,gp);
-        \\        }
-        \\    }
-        \\}
-        \\float y=simd_sum(a0);
-        \\if(!lane) logits[size_t(t+sg)*E+e]=y;
-        \\if(second) {
-        \\    y=simd_sum(a1);
-        \\    if(!lane) logits[size_t(t+sg+4u)*E+e]=y;
-        \\}
+        \\threadgroup float part[4][8];
+        \\m5g_sk4_expert(shortcut+size_t(t)*K,gate+size_t(e)*K,K,n,sg,lane,part);
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if(sg==0u && lane<n)
+        \\    logits[size_t(t+lane)*E+e]=(((part[0][lane]+part[1][lane])+part[2][lane])+part[3][lane]);
     ;
 
     pub const gate_mma_source =
@@ -4477,53 +4481,15 @@ pub const moe = struct {
         \\uint num_tgs=(E+e_per_tg-1u)/e_per_tg;
         \\device float* scratch=reinterpret_cast<device float*>(ctr+uint(CTR));
         \\threadgroup uint is_last_s;
-        \\bool second=(sg+4u<n);
-        \\if(sg<n) {
-        \\    const device bfloat16_t* x_base=shortcut+size_t(t+sg)*K;
-        \\    for(uint eo=0u;eo<e_per_tg;eo++) {
-        \\        uint e=e_base+eo;
-        \\        if(e>=E) break;
-        \\        const device bfloat16_t* g_row=gate+size_t(e)*K;
-        \\        if(second && !(K&7u) && (((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u)) {
-        \\            const device bfloat16_t* x1_base=x_base+size_t(4u)*K;
-        \\            float a0=0.f, a1=0.f;
-        \\            uint k=lane*8u;
-        \\            for(;k+256u<K;k+=512u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
-        \\                uint4 x00=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                uint4 x01=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                uint4 x10=*reinterpret_cast<const device uint4*>(x1_base+ks);
-        \\                uint4 x11=*reinterpret_cast<const device uint4*>(x1_base+ks+256u);
-        \\                float4 lo0=float4(as_type<bfloat4>(w0.xy)), hi0=float4(as_type<bfloat4>(w0.zw));
-        \\                float4 lo1=float4(as_type<bfloat4>(w1.xy)), hi1=float4(as_type<bfloat4>(w1.zw));
-        \\                a0+=m5g_dot8_w(x00,lo0,hi0);
-        \\                a1+=m5g_dot8_w(x10,lo0,hi0);
-        \\                a0+=m5g_dot8_w(x01,lo1,hi1);
-        \\                a1+=m5g_dot8_w(x11,lo1,hi1);
-        \\            }
-        \\            for(;k<K;k+=256u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-        \\                a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+ks),lo,hi);
-        \\                a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x1_base+ks),lo,hi);
-        \\            }
-        \\            float y0=simd_sum(a0), y1=simd_sum(a1);
-        \\            if(!lane) {
-        \\                m5_coh_write_f32(scratch,size_t(t+sg)*E+size_t(e),y0);
-        \\                m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+size_t(e),y1);
-        \\            }
-        \\        } else {
-        \\            float y=m5g_dot_row_expert(x_base,g_row,K,lane,n==1u);
-        \\            if(!lane) m5_coh_write_f32(scratch,size_t(t+sg)*E+size_t(e),y);
-        \\            if(second) {
-        \\                float y1=m5g_dot_row_expert(x_base+size_t(4u)*K,g_row,K,lane,false);
-        \\                if(!lane) m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+size_t(e),y1);
-        \\            }
-        \\        }
-        \\    }
+        \\threadgroup float part[4][8];
+        \\for(uint eo=0u;eo<e_per_tg;eo++){
+        \\    uint e=e_base+eo;
+        \\    if(e>=E) break;
+        \\    m5g_sk4_expert(shortcut+size_t(t)*K,gate+size_t(e)*K,K,n,sg,lane,part);
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if(sg==0u && lane<n)
+        \\        m5_coh_write_f32(scratch,size_t(t+lane)*E+size_t(e),(((part[0][lane]+part[1][lane])+part[2][lane])+part[3][lane]));
+        \\    if(eo+1u<e_per_tg) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\}
         \\if(!lane) metal::atomic_thread_fence(metal::mem_flags::mem_device,metal::memory_order_seq_cst,metal::thread_scope_device);
         \\threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
@@ -4539,7 +4505,7 @@ pub const moe = struct {
         \\const bool has_mult=!BIAS_ON_LOGITS && (uint(bias_shape[0])==2u*E);
         \\m5_route_row<true>(scratch+size_t(t+sg)*E,bias,ids+size_t(t+sg)*topk,weights+size_t(t+sg)*topk,
         \\    E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,has_mult,uint(E_LO),uint(E_HI),lane);
-        \\if(second) {
+        \\if(sg+4u<n) {
         \\    m5_route_row<true>(scratch+size_t(t+sg+4u)*E,bias,ids+size_t(t+sg+4u)*topk,weights+size_t(t+sg+4u)*topk,
         \\        E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,has_mult,uint(E_LO),uint(E_HI),lane);
         \\}
@@ -4818,7 +4784,8 @@ pub const mxfp4_nax = struct {
         \\threadgroup uint2 totals[17];
         \\uint e=thread_index_in_threadgroup, lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
         \\uint count=uint(ids_shape[0])*uint(ids_shape[1]);
-        \\uint capacity=min(count,(count+63)/64+uint(EXPERTS)-1);
+        \\uint win_m=uint(WIN_M);
+        \\uint capacity=min(count,(count+win_m-1)/win_m+uint(EXPERTS)-1);
         \\atomic_store_explicit(cursor+e,0u,memory_order_relaxed);
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\for(uint i=e;i<count;i+=512){
@@ -4827,7 +4794,7 @@ pub const mxfp4_nax = struct {
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\uint n=atomic_load_explicit(cursor+e,memory_order_relaxed);
-        \\uint2 size=uint2(n,(n+63)/64);
+        \\uint2 size=uint2(n,(n+win_m-1)/win_m);
         \\uint2 base=simd_prefix_exclusive_sum(size);
         \\if(lane==31) totals[sg]=base+size;
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4836,8 +4803,8 @@ pub const mxfp4_nax = struct {
         \\for(uint j=0;j<size.y;j++){
         \\    uint i=3*(base.y+j);
         \\    windows[i]=e;
-        \\    windows[i+1]=base.x+64*j;
-        \\    windows[i+2]=min(64u,n-64*j);
+        \\    windows[i+1]=base.x+win_m*j;
+        \\    windows[i+2]=min(win_m,n-win_m*j);
         \\}
         \\if(e==511) totals[16]=base+size;
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4996,7 +4963,7 @@ pub const mxfp4_nax = struct {
             .source = sort_source,
             .inputs = &.{input("ids", .uint32)},
             .outputs = &.{ output("slots", .uint32), output("windows", .uint32) },
-            .params = &.{.{ .name = "EXPERTS", .kind = .fc_int }},
+            .params = &.{ .{ .name = "EXPERTS", .kind = .fc_int }, .{ .name = "WIN_M", .kind = .fc_int } },
         };
     }
 

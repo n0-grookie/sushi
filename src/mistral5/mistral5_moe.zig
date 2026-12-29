@@ -284,7 +284,7 @@ const gate_mma_min_rows: c_int = 64;
 const gate_router_scratch_words: usize = @intCast(api.engine.counter_page_words - api.engine.counter_words);
 
 pub fn gateRouterFits(t: c_int, n_exp: c_int) bool {
-    if (t <= 0 or n_exp <= 0 or n_exp > max_experts) return false;
+    if (t <= 0 or t >= gate_mma_min_rows or n_exp <= 0 or n_exp > max_experts) return false;
     const ty_count = @divTrunc(t - 1, 8) + 1;
     if (ty_count > api.engine.counter_words) return false;
     return @as(usize, @intCast(t)) * @as(usize, @intCast(n_exp)) <= gate_router_scratch_words;
@@ -311,8 +311,8 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
         return router(logits, bias, opts);
     }
     const topk: c_int = @intCast(opts.top_k);
-    const e_per_tg: c_int = 1;
-    const group: c_int = @as(c_int, @min(t, 4)) * 32;
+    const e_per_tg: c_int = if (t >= 5 and n_exp >= 256) 2 else 1;
+    const group: c_int = 128;
     const grid_x = (@divTrunc(n_exp - 1, e_per_tg) + 1) * group;
     const grid_y = @divTrunc(t - 1, 8) + 1;
     var cfg: api.KernelConfig = .{ .grid = .{ grid_x, grid_y, 1 }, .group = .{ group, 1, 1 } };
@@ -336,7 +336,7 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
     const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
-    const group: c_int = if (t >= gate_mma_min_rows) 256 else @as(c_int, @min(t, 4)) * 32;
+    const group: c_int = if (t >= gate_mma_min_rows) 256 else 128;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
@@ -784,8 +784,7 @@ test "mistral5 gate logits preserve lane accumulation across full and singleton 
             defer api.free(x);
             const y = try gateLogits(x, w);
             defer api.free(y);
-            var want: [9]f32 = @splat(1);
-            if (stride == 256 and t_n == 9) want[8] = 2;
+            const want: [9]f32 = @splat(1);
             try std.testing.expectEqualSlices(f32, want[0..t_n], (try api.data(f32, y))[0..t_n]);
         }
     }
@@ -953,7 +952,7 @@ pub fn testFlashNonNaxMoeShapes() !void {
         defer nax.end();
         try std.testing.expect(!qmvFits(1536, 7168, 512));
     }
-    try std.testing.expectEqual(@as(c_int, 512 * 32), gateConfig(512, 1).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);
